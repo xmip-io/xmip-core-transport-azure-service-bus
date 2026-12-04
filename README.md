@@ -1,12 +1,12 @@
 # xmip-core-transport-azure-service-bus
 
-Azure Service Bus transport: a Shared Access Signature over the REST API — send a Stream as a message, receive with peek-lock and complete each message once the runtime accepts it — a queue is a Location. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+Azure Service Bus transport: a Shared Access Signature over the REST API — send a Stream as a message, receive with peek-lock and complete each message once the runtime accepts it — a queue is a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 A Send Location sends to the queue its `queue` setting names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which it reads, through `transport::destination::named`, as that queue, its address naming only the namespace. A target naming another queue still wins (ADR-0064, amendment 2026-11-10).
 
 A Location signs under the shared access policy its `key_name` setting names, `RootManageSharedAccessKey` or one of its own, with the policy's key its `secret = "<name>"` names: a `password` secret kept in the Administration Database and never in configuration, read at each request, a send and a receive's peek-lock, complete and unlock alike, so a key set again reaches the next request without a restart (ADR-0019, amendment 2026-10-29; ADR-0015, amendment 2026-11-25). A Location naming a secret and no `key_name` is refused as the node starts: a Shared Access Signature names its policy.
 
-The judgment of a namespace's answers, and the forms a Shared Access Signature goes out in, come from [xmip-core-transport-azure](https://github.com/IlleNilsson/xmip-core-transport-azure), where every Azure technology shares what Azure speaks over HTTP (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/IlleNilsson/xmip-core-transport-http).
+The judgment of a namespace's answers, and the forms a Shared Access Signature goes out in, come from [xmip-core-transport-azure](https://github.com/xmip-io/xmip-core-transport-azure), where every Azure technology shares what Azure speaks over HTTP (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
 
 The signature itself is the presenter's: a Location presents an identity, the build hands in the mechanism's module, xmip-core-authenticate-azure-sas, and the client signs each request through `http::signed`, the token naming the queue's URL. The far end a test or the System Tests run admits each request through what it is handed (`ServiceBusTransport::admitting`), the same module behind the gates; handed nothing, it takes every request, as the loopback pair does. Until 2026-12-04 the signer was `azure::sas`, both sides.
 
@@ -29,4 +29,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.

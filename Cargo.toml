@@ -3,7 +3,7 @@ name = "xmip-core-transport-azure-service-bus"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-azure-service-bus"
+repository = "https://github.com/xmip-io/xmip-core-transport-azure-service-bus"
 description = "Azure Service Bus transport: a Shared Access Signature over the REST API — send a Stream as a message, receive with peek-lock and complete each message once it is a Stream — a queue is a Location. A xmip-core-transport technology."
 publish.workspace = true
 
