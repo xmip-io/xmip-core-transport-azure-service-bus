@@ -2,29 +2,34 @@
 //! test or the System Tests put on loopback.
 //!
 //! Not Service Bus. One session holds the messages of every queue it is
-//! asked about in memory, verifies every request's token against one
-//! policy, and answers the four calls with the shapes the service answers
-//! them — 201 for a send, the locked message with its `BrokerProperties`
-//! for a peek-lock and 204 where the queue is empty, 200 for a complete and
-//! for an unlock, the XML error with its subcode. A peek-lock that finds
-//! nothing answers at once and records the wait it was asked for rather
-//! than holding the connection; a locked message stays on the queue until
-//! it is completed, as the service keeps it, and is offered again once it
-//! is unlocked.
+//! asked about in memory, admits every request through the [`Admit`] it is
+//! handed — the Shared Access Signature's module behind the gates, where
+//! the build links it — and answers the four calls with the shapes the
+//! service answers them — 201 for a send, the locked message with its
+//! `BrokerProperties` for a peek-lock and 204 where the queue is empty, 200
+//! for a complete and for an unlock, the XML error with its subcode, the
+//! mechanism's words where it refused. It checks no token itself
+//! (`azure::signing::admitted`); until 2026-12-04 it verified one with
+//! `azure::sas`. A peek-lock that finds nothing answers at once and
+//! records the wait it was asked for rather than holding the connection; a
+//! locked message stays on the queue until it is completed, as the service
+//! keeps it, and is offered again once it is unlocked. The namespace an
+//! origin names is the one the request's `Host` reaches.
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
 use transport::Taken;
+use transport::admit::Admit;
 use transport::error::Result;
 
 use crate::ceiling;
 use crate::client::chosen_id;
 use crate::properties::{self, BROKER_PROPERTIES};
 use azure::namespace::{self, subcode};
-use azure::sas::{self, Signer, Token};
 use http::server;
 use net::http::{Request, Response};
 
@@ -59,18 +64,20 @@ struct Held {
 }
 
 pub struct Session {
-    signer: Signer,
+    /// What admits each request; every request where it is handed none.
+    admit: Option<Arc<dyn Admit>>,
     queues: BTreeMap<String, Vec<Held>>,
     next: u64,
     timeout: Option<Duration>,
 }
 
 impl Session {
-    /// Answer requests whose token `policy` made with `key`.
+    /// Answer the requests `admit` admits, each by the mechanism its
+    /// `Authorization` names; every request where it is handed none.
     #[must_use]
-    pub fn new(policy: &str, key: &str) -> Self {
+    pub fn new(admit: Option<Arc<dyn Admit>>) -> Self {
         Self {
-            signer: Signer::new(policy, key),
+            admit,
             queues: BTreeMap::new(),
             next: 1,
             timeout: None,
@@ -111,15 +118,16 @@ impl Session {
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        let token = match self.signer.verify(request, sas::now()) {
-            Ok(token) => token,
-            Err(failure) => return refused(401, &failure.message),
-        };
+        if let Some(admit) = &self.admit
+            && let Err(failure) = azure::signing::admitted(admit.as_ref(), request)
+        {
+            return refused(401, &failure.message);
+        }
         let path = request.path.strip_prefix('/').unwrap_or(&request.path);
         let Some((queue, rest)) = path.rsplit_once("/messages") else {
             return refused(404, "40400: Not a queue's messages");
         };
-        let origin = origin(&token, queue);
+        let origin = origin(request, queue);
         match (request.method.as_str(), rest) {
             ("POST", "") => self.send(queue, &origin, request),
             ("POST", "/head") => self.peek_lock(queue, &origin, request),
@@ -237,10 +245,11 @@ fn under_lock(held: &[Held], locked: &str) -> Option<usize> {
         .position(|m| m.id == id && m.lock.as_deref() == Some(lock))
 }
 
-/// The queue `queue` as an origin names it: the token's namespace, then
-/// the queue's path.
-fn origin(token: &Token, queue: &str) -> String {
-    format!("{}/{queue}", token.namespace())
+/// The queue `queue` as an origin names it: the namespace the request's
+/// `Host` reaches, then the queue's path.
+fn origin(request: &Request, queue: &str) -> String {
+    let host = request.header_value("host").unwrap_or_default();
+    format!("http://{host}/{queue}")
 }
 
 fn locked(queue: &str, id: Option<String>, wait: u8) -> Event {
@@ -261,21 +270,26 @@ fn refused(status: u16, detail: &str) -> (Event, Response) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use azure::signing::SAS;
     use std::assert_matches;
 
-    const RESOURCE: &str = "http://ns.local/orders";
+    /// `method` on `path` as the stand-in signs it with `key`: the token is
+    /// its mechanism's module's to test, the framing this crate's
+    /// (ADR-0068).
+    fn signed_with(method: &str, path: &str, key: &str) -> Request {
+        Request::new(method, path)
+            .header("Host", "ns.local")
+            .header("Authorization", &format!("SharedAccessSignature {key}"))
+    }
 
     fn signed(method: &str, path: &str) -> Request {
-        Signer::new("policy", "secret").sign(
-            Request::new(method, path).header("Host", "ns.local"),
-            RESOURCE,
-            sas::now() + 60,
-        )
+        signed_with(method, path, "secret")
     }
 
     #[test]
     fn a_session_answers_in_service_buss_shapes_and_refuses_a_bad_token() {
-        let mut session = Session::new("policy", "secret");
+        let admit = http::fixture::admitting(SAS[0], "policy", "secret");
+        let mut session = Session::new(Some(admit));
         let sent = signed("POST", "/orders/messages").body(b"a<b");
         let (event, response) = session.answer(&sent);
         assert_eq!(response.status, 201);
@@ -354,15 +368,18 @@ mod tests {
             (event, response.status),
             (Event::Refused("40000".to_string()), 413)
         );
-        let wrong = Signer::new("policy", "wrong").sign(
-            Request::new("POST", "/orders/messages"),
-            RESOURCE,
-            sas::now() + 60,
-        );
+        let wrong = signed_with("POST", "/orders/messages", "wrong");
         let (event, response) = session.answer(&wrong);
-        assert_eq!(
-            (event, response.status),
-            (Event::Refused("40103".to_string()), 401)
+        assert_eq!(response.status, 401);
+        assert_matches!(event, Event::Refused(why) if why.contains("policy's secret"));
+        let unsigned = Request::new("POST", "/orders/messages").header("Host", "ns.local");
+        let (_, response) = session.answer(&unsigned);
+        assert_eq!(response.status, 401, "a request with no token");
+        let (event, _) = Session::new(None).answer(&unsigned.body(b"e"));
+        assert_matches!(
+            event,
+            Event::Sent(_),
+            "a session handed nothing to admit by takes every request"
         );
     }
 }

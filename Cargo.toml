@@ -25,11 +25,13 @@ http = { workspace = true, optional = true }
 # HTTP/1.1 on the wire (`net::http`) and the URL an endpoint is
 # (`net::Endpoint`): the one codec every technology riding on HTTP calls.
 net = { workspace = true, optional = true }
-# The Shared Access Signature and the judgement of a namespace's answers,
+# The forms a Shared Access Signature goes out in, the admission a far end
+# reads (`azure::signing`), and the judgement of a namespace's answers,
 # which this crate carried with its HMAC-SHA256 and base64 until
 # 2026-09-14; what Azure speaks is the Azure crate's (ADR-0044, the owner's
-# ruling of 2026-09-22). Its declaration alone where this crate is
-# (`key_name::key_name`).
+# ruling of 2026-09-22). The signature itself is the presenter's,
+# xmip-core-authenticate-azure-sas, handed in by the build (ADR-0068). Its
+# declaration alone where this crate is (`key_name::key_name`).
 azure = { workspace = true, default-features = false }
 # BrokerProperties travels as a JSON header, and serde reads it.
 serde_json = { version = "1", optional = true }
@@ -38,6 +40,9 @@ serde_json = { version = "1", optional = true }
 # A Location's secret held in memory (`transport::secured::Kept`), from the
 # capability's test support and never a production build (ADR-0044).
 transport = { workspace = true, features = ["test-support"] }
+# The stand-in admission a far end checks a stand-in's signature by
+# (`http::fixture::admitting`), from the http technology's test support.
+http = { workspace = true, features = ["test-support"] }
 
 [features]
 # The code and its declaration: the transport guide's "The declaration",

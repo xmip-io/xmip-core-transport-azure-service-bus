@@ -6,11 +6,13 @@ A Send Location sends to the queue its `queue` setting names: it sends to the em
 
 A Location signs under the shared access policy its `key_name` setting names, `RootManageSharedAccessKey` or one of its own, with the policy's key its `secret = "<name>"` names: a `password` secret kept in the Administration Database and never in configuration, read at each request, a send and a receive's peek-lock, complete and unlock alike, so a key set again reaches the next request without a restart (ADR-0019, amendment 2026-10-29; ADR-0015, amendment 2026-11-25). A Location naming a secret and no `key_name` is refused as the node starts: a Shared Access Signature names its policy.
 
-The Shared Access Signature and the judgment of a namespace's answers come from [xmip-core-transport-azure](https://github.com/IlleNilsson/xmip-core-transport-azure), where every Azure technology shares what Azure speaks over HTTP (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/IlleNilsson/xmip-core-transport-http).
+The judgment of a namespace's answers, and the forms a Shared Access Signature goes out in, come from [xmip-core-transport-azure](https://github.com/IlleNilsson/xmip-core-transport-azure), where every Azure technology shares what Azure speaks over HTTP (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/IlleNilsson/xmip-core-transport-http).
+
+The signature itself is the presenter's: a Location presents an identity, the build hands in the mechanism's module, xmip-core-authenticate-azure-sas, and the client signs each request through `http::signed`, the token naming the queue's URL. The far end a test or the System Tests run admits each request through what it is handed (`ServiceBusTransport::admitting`), the same module behind the gates; handed nothing, it takes every request, as the loopback pair does. Until 2026-12-04 the signer was `azure::sas`, both sides.
 
 Requests go on connections kept between them (`http::endpoint::Connections`, offering HTTP/1.1): the transport holds them and hands them to every client it makes, so a call costs one exchange and not a connect, a TLS handshake and a `Connection: close`, as it did until 2026-09-27.
 
-The namespace an origin names is `azure::sas::Token::namespace`; until 2026-09-28 this technology and Event Hubs each cut a token's resource by hand.
+The namespace an origin names is the one the request's `Host` reaches; until 2026-12-04 it was read from the token (`azure::sas::Token::namespace`), and until 2026-09-28 this technology and Event Hubs each cut a token's resource by hand.
 
 ## How a received message is acknowledged
 

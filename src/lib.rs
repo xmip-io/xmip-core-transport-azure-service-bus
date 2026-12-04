@@ -21,12 +21,18 @@
 //! ```
 //!
 //! The endpoint and HTTP itself come from the http
-//! technology; the Shared Access Signature and the namespace's error and
-//! judgment from the Azure crate, the flat XML scan from the capability
-//! (ADR-0044). The signature and the error lived here until 2026-09-14,
-//! imported sideways by azure-event-hubs, and in the http technology until
-//! the owner's ruling of 2026-09-22: what Azure speaks is the Azure crate's
-//! to share.
+//! technology; the namespace's error and judgment from the Azure crate,
+//! the flat XML scan from the capability (ADR-0044). The signature and the
+//! error lived here until 2026-09-14, imported sideways by
+//! azure-event-hubs, and in the http technology until the owner's ruling
+//! of 2026-09-22: what Azure speaks is the Azure crate's to share.
+//!
+//! The Shared Access Signature is the identity's presenter's: the Location
+//! presents an identity, the build hands in the mechanism's module
+//! (xmip-core-authenticate-azure-sas), and the client signs through
+//! `http::signed`. The far end admits through what it is handed
+//! ([`ServiceBusTransport::admitting`]), the same module behind the gates.
+//! Until 2026-12-04 the signer was `azure::sas`, both sides.
 //!
 //! A message is bytes — the body as it is, 256 KiB at most on the
 //! Standard tier every namespace starts at: [`ceiling`]. Nothing is
@@ -75,7 +81,7 @@ use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 #[cfg(feature = "default")]
 use transport::{Acknowledgement, Arrived, Configured, Directions, Headers, Transport, Verdict};
 #[cfg(feature = "default")]
-use transport::{ArrivalIdentity, listening::Listening, socket};
+use transport::{ArrivalIdentity, admit::Admit, listening::Listening, socket};
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
@@ -96,13 +102,12 @@ pub const MAX_WAIT: u8 = 230;
 #[cfg(feature = "default")]
 pub const MAX_MESSAGES: usize = 10;
 
-/// What the loopback pair agrees on: one queue, one policy and its key.
+/// What the loopback pair agrees on: one queue and one policy, the
+/// requests unsigned as the pair is handed no identity.
 #[cfg(feature = "default")]
 const LOOPBACK_QUEUE: &str = "orders";
 #[cfg(feature = "default")]
 const LOOPBACK_POLICY: &str = "RootManageSharedAccessKey";
-#[cfg(feature = "default")]
-const LOOPBACK_KEY: &str = "probe";
 
 #[cfg(feature = "default")]
 #[derive(Clone)]
@@ -110,17 +115,20 @@ pub struct ServiceBusTransport {
     endpoint: String,
     queue: String,
     policy: String,
-    key: String,
     wait: u8,
     timeout: Option<Duration>,
     /// The connections kept to the service, shared by every client this
     /// makes.
     connections: Connections,
-    /// The secret a Location names, the key of the shared access policy
-    /// `policy` names, which a Shared Access Signature is made with, read
-    /// at each request (ADR-0019, amendment 2026-10-29; ADR-0015,
-    /// amendment 2026-11-25); `key` where it names none.
-    secret: Option<transport::Secured>,
+    /// The identity a Location presents, the key of the shared access
+    /// policy `policy` names, which its presenter makes a Shared Access
+    /// Signature with, read at each request (ADR-0019, amendment
+    /// 2026-10-29; ADR-0015, amendment 2026-11-25); unsigned where it
+    /// names none.
+    presenting: Option<transport::Presenting>,
+    /// What the far end admits a request by; every request where it is
+    /// handed none.
+    admit: Option<Arc<dyn Admit>>,
 }
 
 #[cfg(feature = "default")]
@@ -134,19 +142,26 @@ impl ServiceBusTransport {
             endpoint: endpoint.into(),
             queue: queue.to_string(),
             policy: String::new(),
-            key: String::new(),
             wait: 0,
             timeout: None,
             connections: Connections::new(),
-            secret: None,
+            presenting: None,
+            admit: None,
         }
     }
 
-    /// Sign as this shared access policy with its key.
+    /// Sign as this shared access policy, its key the identity's.
     #[must_use]
-    pub fn with_policy(mut self, policy: &str, key: &str) -> Self {
+    pub fn with_policy(mut self, policy: &str) -> Self {
         self.policy = policy.to_string();
-        self.key = key.to_string();
+        self
+    }
+
+    /// Admit each request the far end takes by `admit`, the mechanism's
+    /// module behind the gates where the build links it.
+    #[must_use]
+    pub fn admitting(mut self, admit: Arc<dyn Admit>) -> Self {
+        self.admit = Some(admit);
         self
     }
 
@@ -162,16 +177,13 @@ impl ServiceBusTransport {
         self
     }
 
-    /// The client this transport speaks through, signing with the policy's
-    /// key the Location's secret holds, read now, or this transport's own
-    /// where it names none.
+    /// The client this transport speaks through, each request signed by
+    /// the identity the Location presents; unsigned where it names none.
     ///
     /// # Errors
-    /// Where the endpoint is not an HTTP URL, or the secret is not set or
-    /// not a password.
+    /// Where the endpoint is not an HTTP URL.
     pub fn client(&self) -> Result<Client> {
-        let key = transport::secured::presented(self.secret.as_ref(), &self.key, self.name())?;
-        let client = Client::new(&self.endpoint, &self.policy, &key)?;
+        let client = Client::new(&self.endpoint, &self.policy, self.presenting.clone())?;
         let client = client.sharing(self.connections.clone());
         Ok(match self.timeout {
             Some(timeout) => client.timing_out_after(timeout),
@@ -179,11 +191,11 @@ impl ServiceBusTransport {
         })
     }
 
-    /// A far end that holds this transport's policy and key, for a test or
-    /// the System Tests to run on loopback.
+    /// A far end that admits by what this transport is handed, for a test
+    /// or the System Tests to run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session = Session::new(&self.policy, &self.key);
+        let session = Session::new(self.admit.clone());
         match self.timeout {
             Some(timeout) => session.timing_out_after(timeout),
             None => session,
@@ -281,6 +293,13 @@ impl Configured for ServiceBusTransport {
     const SETTINGS: &'static Settings = declaration::SETTINGS;
     const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
 
+    /// Service Bus takes a request's token in `Authorization`.
+    const FRAMES: &'static [transport::Frame] = azure::signing::FRAMES;
+
+    /// The Location's own secret is the policy's key, signing by Shared
+    /// Access Signature.
+    const OWN: &'static [transport::Form] = azure::signing::SAS;
+
     /// The queue setting: the address names only the namespace.
     fn own_target(_address: &str) -> &str {
         transport::destination::OWN
@@ -291,7 +310,7 @@ impl Configured for ServiceBusTransport {
     }
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
-        // The policy's key is the Location's secret (`secured_by`).
+        // The policy's key is the Location's secret (`presenting`).
         let mut transport = Self::new(address, settings.text("queue"));
         if let Some(seconds) = settings.optional_integer("wait_seconds") {
             // The declaration holds it to MAX_WAIT; waiting caps it again.
@@ -303,12 +322,12 @@ impl Configured for ServiceBusTransport {
         Ok(transport)
     }
 
-    /// The key of the policy `key_name` names, which the Location's secret
-    /// holds, read at each request: its sends, and its receive's
-    /// peek-locks, completes and unlocks. A Location naming a secret and no
+    /// The identity the Location presents, the key of the policy
+    /// `key_name` names, read at each request: its sends, and its
+    /// receive's peek-locks, completes and unlocks. A Location naming a secret and no
     /// `key_name` is refused (`azure::key_name::signing_as`).
-    fn secured_by(mut self, secret: transport::Secured) -> Result<Self> {
-        self.secret = Some(azure::key_name::signing_as(&self.policy, secret)?);
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        self.presenting = Some(azure::key_name::signing_as(&self.policy, presenting)?);
         Ok(self)
     }
 
@@ -322,13 +341,12 @@ impl Configured for ServiceBusTransport {
 
 #[cfg(feature = "default")]
 impl ServiceBusTransport {
-    /// Both ends on this machine: an ephemeral local port, one policy and
-    /// key the far end expects and the near end signs with, the loopback
-    /// timeout.
+    /// Both ends on this machine: an ephemeral local port, one policy, no
+    /// identity and nothing to admit by, the loopback timeout.
     #[must_use]
     pub fn loopback() -> Self {
         Self::new("http://127.0.0.1:0", LOOPBACK_QUEUE)
-            .with_policy(LOOPBACK_POLICY, LOOPBACK_KEY)
+            .with_policy(LOOPBACK_POLICY)
             .timing_out_after(LOOPBACK_TIMEOUT)
     }
 }
@@ -369,16 +387,31 @@ impl Loopback for ServiceBusTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use azure::signing::SAS;
     use std::assert_matches;
     use std::thread::JoinHandle;
     use transport::Taken;
+    use transport::secured::Kept;
     use xcore::settings::Applies;
 
-    fn node(endpoint: &str, key: &str) -> ServiceBusTransport {
+    fn node(endpoint: &str) -> ServiceBusTransport {
         ServiceBusTransport::new(endpoint, "orders")
-            .with_policy("policy", key)
+            .with_policy("policy")
             .waiting(1)
             .timing_out_after(Duration::from_secs(2))
+    }
+
+    /// The policy's key `key`, presented by the capability's stand-in:
+    /// what signs is its mechanism's module's (ADR-0068).
+    fn presenting(key: &str) -> transport::Presenting {
+        let kept = Arc::new(Kept::default());
+        kept.set("partner-x.bus", xcore::SecretKind::Password, key);
+        kept.presenting_in("partner-x.bus", SAS)
+    }
+
+    /// The far end's stand-in, admitting what is signed with `key`.
+    fn admitting(key: &str) -> Arc<dyn Admit> {
+        http::fixture::admitting(SAS[0], "policy", key)
     }
 
     #[test]
@@ -415,7 +448,10 @@ mod tests {
         );
         assert_eq!(received.wait, 60);
         assert_eq!(received.timeout, Some(Duration::from_secs(90)));
-        assert!(received.key.is_empty(), "the key is the Location's secret");
+        assert!(
+            received.presenting.is_none(),
+            "the key is the Location's secret"
+        );
         let Err(refused) = ServiceBusTransport::open(namespace, Applies::Send, &given[1..]) else {
             panic!("the queue is required, and a Send Location does not long-poll");
         };
@@ -439,7 +475,10 @@ mod tests {
     #[test]
     fn an_accepted_or_refused_message_is_completed_and_a_failed_one_is_received_again() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let near = node(&format!("http://{address}"), "secret");
+        let near = node(&format!("http://{address}"))
+            .admitting(admitting("secret"))
+            .presenting(presenting("secret"))
+            .expect("presents");
         // Three sends; three peek-locks and the one that finds nothing left
         // unlocked; a complete, an unlock and a complete; a peek-lock, the
         // empty one, a complete.
@@ -492,33 +531,36 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_key_is_refused_with_service_buss_own_status_and_subcode() {
+    fn a_wrong_key_is_refused_with_service_buss_own_status_and_the_reason() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let far_end = serve(node("http://x", "secret").session(), listener, 1);
-        let failure = node(&format!("http://{address}"), "wrong")
+        let session = node("http://x").admitting(admitting("secret")).session();
+        let far_end = serve(session, listener, 1);
+        let failure = node(&format!("http://{address}"))
+            .presenting(presenting("d3Jvbmc="))
+            .expect("presents")
             .send("", b"x")
             .expect_err("refused");
-        assert!(failure.message.contains("401 40103"), "{failure}");
+        assert!(failure.message.contains("401"), "{failure}");
         assert!(!failure.retryable);
         let (_, events) = far_end.join().expect("thread");
-        assert_eq!(events, vec![Event::Refused("40103".to_string())]);
+        assert_matches!(&events[..], [Event::Refused(why)] if why.contains("policy's secret"));
     }
 
     #[test]
     fn a_location_sends_and_receives_with_the_key_of_the_policy_it_names_from_its_secret() {
-        use transport::secured::Kept;
         use xcore::settings::Given;
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         // A send; a peek-lock, the empty one after it; a complete.
-        let far_end = serve(node("http://x", &drawn).session(), listener, 4);
+        let session = node("http://x").admitting(admitting(&drawn)).session();
+        let far_end = serve(session, listener, 4);
         let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let endpoint = format!("http://{address}");
-        let kept = std::sync::Arc::new(Kept::default());
+        let kept = Arc::new(Kept::default());
         let unnamed = [text("queue", "orders")];
         let refused = ServiceBusTransport::open(&endpoint, Applies::Send, &unnamed)
             .expect("built")
-            .secured_by(kept.secured("partner-x.bus"))
+            .presenting(kept.presenting_in("partner-x.bus", SAS))
             .err()
             .expect("a secret with no policy is refused");
         assert!(
@@ -529,7 +571,7 @@ mod tests {
         let near = ServiceBusTransport::open(&endpoint, Applies::Receive, &given)
             .expect("built")
             .timing_out_after(Duration::from_secs(2))
-            .secured_by(kept.secured("partner-x.bus"))
+            .presenting(kept.presenting_in("partner-x.bus", SAS))
             .expect("Service Bus presents the policy's key");
         let unset = near.send("", b"x").expect_err("not set yet");
         assert!(
@@ -548,23 +590,23 @@ mod tests {
 
     #[test]
     fn a_queue_is_not_claimed_and_an_unreachable_endpoint_is_retryable() {
-        let near = node("http://127.0.0.1:1", "secret");
+        let near = node("http://127.0.0.1:1");
         assert!(near.claims().is_none());
         assert_eq!(near.name(), "azure-service-bus");
         assert!(near.directions().receives() && near.directions().sends());
         assert!(near.receive().expect_err("nothing listening").retryable);
         assert!(
-            !node("ns.local", "s")
+            !node("ns.local")
                 .send("", b"x")
                 .expect_err("no scheme")
                 .retryable
         );
-        assert_eq!(node("http://x", "s").waiting(255).wait, MAX_WAIT);
+        assert_eq!(node("http://x").waiting(255).wait, MAX_WAIT);
     }
 
     #[test]
     fn what_is_over_the_ceiling_is_refused_before_the_wire_with_the_reason() {
-        let near = node("http://127.0.0.1:1", "secret");
+        let near = node("http://127.0.0.1:1");
         let over = vec![b'x'; ceiling() + 1];
         let failure = near.send("", &over).expect_err("over the ceiling");
         assert!(!failure.retryable);

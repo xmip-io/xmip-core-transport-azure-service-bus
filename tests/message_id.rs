@@ -14,8 +14,10 @@ const KEY: &str = "0b6f5a52-7c1e-4d0a-9a4e-3f1d2c8b9e70";
 #[test]
 fn a_keyed_message_carries_the_journey_id_as_its_message_id_on_every_attempt() {
     let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bound");
-    let near = ServiceBusTransport::new(format!("http://{address}"), "orders")
-        .with_policy("policy", "secret");
+    // Unsigned, and a far end handed nothing to admit by: what is tested is
+    // the id a message carries, not who signed it.
+    let near =
+        ServiceBusTransport::new(format!("http://{address}"), "orders").with_policy("policy");
     let mut session = near.session();
     let far_end = thread::spawn(move || {
         (0..3)
