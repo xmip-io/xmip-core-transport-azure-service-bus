@@ -134,7 +134,7 @@ pub struct ServiceBusTransport {
 #[cfg(feature = "default")]
 impl ServiceBusTransport {
     /// Speak to the namespace at `endpoint` — `https://<ns>.servicebus.
-    /// windows.net` in the cloud, `http://host:port` for a stand-in —
+    /// windows.net` at Azure, `http://host:port` for a stand-in —
     /// about `queue`.
     #[must_use]
     pub fn new(endpoint: impl Into<String>, queue: &str) -> Self {

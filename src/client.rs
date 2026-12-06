@@ -2,7 +2,7 @@
 //! Shared Access Signature over one connection to the namespace.
 //!
 //! A queue is a path under the namespace — `https://ns.servicebus.windows.
-//! net/orders` in the cloud, `http://127.0.0.1:port/orders` for a stand-in
+//! net/orders` at Azure, `http://127.0.0.1:port/orders` for a stand-in
 //! — and its messages are four calls: `POST …/messages` sends one, `POST
 //! …/messages/head` peeks the next and locks it, `DELETE …/messages/<id>/
 //! <lock>` completes it, `PUT …/messages/<id>/<lock>` unlocks it. A

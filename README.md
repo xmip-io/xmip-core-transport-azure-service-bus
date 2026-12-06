@@ -1,30 +1,47 @@
 # xmip-core-transport-azure-service-bus
 
-Azure Service Bus transport: a Shared Access Signature over the REST API — send a Stream as a message, receive with peek-lock and complete each message once the runtime accepts it — a queue is a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+Azure Service Bus queues over their Representational State Transfer (REST) interface: one message is one Stream, its `MessageId` beside it. A Receive Location peek-locks messages and completes each once the runtime has accepted it; a Send Location sends a Stream as one message. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A Send Location sends to the queue its `queue` setting names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which it reads, through `transport::destination::named`, as that queue, its address naming only the namespace. A target naming another queue still wins (ADR-0064, amendment 2026-11-10).
+A Location's address is the namespace's URL behind the scheme, `azure-service-bus://https://<namespace>.servicebus.windows.net`, and its `queue` setting names the queue it receives from and sends to. A Send Location sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which `transport::destination::named` reads as that queue; a target naming another queue wins (ADR-0064, amendment 2026-11-10).
 
-A Location signs under the shared access policy its `key_name` setting names, `RootManageSharedAccessKey` or one of its own, with the policy's key its `secret = "<name>"` names: a `password` secret kept in the Administration Database and never in configuration, read at each request, a send and a receive's peek-lock, complete and unlock alike, so a key set again reaches the next request without a restart (ADR-0019, amendment 2026-10-29; ADR-0015, amendment 2026-11-25). A Location naming a secret and no `key_name` is refused as the node starts: a Shared Access Signature names its policy.
+A message is bytes, gathered whole, 256 KiB at most (`ceiling`, the Standard tier's). A receive takes up to ten (`MAX_MESSAGES`), each peek-locked by `POST …/messages/head`, long-polling an empty queue for up to `wait_seconds`; its headers, `BrokerProperties` among them, travel beside it. A send is one `POST …/messages`.
 
-The judgment of a namespace's answers, and the forms a Shared Access Signature goes out in, come from [xmip-core-transport-azure](https://github.com/xmip-io/xmip-core-transport-azure), where every Azure technology shares what Azure speaks over HTTP (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
+What a namespace's answers mean comes from [xmip-core-transport-azure](https://github.com/xmip-io/xmip-core-transport-azure), shared by every Azure technology (ADR-0044, amendment 2026-09-24). HTTP and the kept connections (`http::endpoint::Connections`, HTTP/1.1) are [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http)'s.
 
-The signature itself is the presenter's: a Location presents an identity, the build hands in the mechanism's module, xmip-core-authenticate-azure-sas, and the client signs each request through `http::signed`, the token naming the queue's URL. The far end a test or the System Tests run admits each request through what it is handed (`ServiceBusTransport::admitting`), the same module behind the gates; handed nothing, it takes every request, as the loopback pair does. Until 2026-12-04 the signer was `azure::sas`, both sides.
+## Acknowledgement
 
-Requests go on connections kept between them (`http::endpoint::Connections`, offering HTTP/1.1): the transport holds them and hands them to every client it makes, so a call costs one exchange and not a connect, a TLS handshake and a `Connection: close`, as it did until 2026-09-27.
+A receive peek-locks each message and completes none; it never receives and deletes. Every message it hands on is whole and stays locked until the runtime gives its verdict after the whole receive cycle (runtime-model section 5):
 
-The namespace an origin names is the one the request's `Host` reaches; until 2026-12-04 it was read from the token (`azure::sas::Token::namespace`), and until 2026-09-28 this technology and Event Hubs each cut a token's resource by hand.
+- **Accepted** completes it (`DELETE …/messages/<id>/<lock>`).
+- **Refused** completes it too. Dead-lettering is a settlement of the Advanced Message Queuing Protocol (AMQP) and of Azure's software development kits, and the REST interface has no dead-letter call, so a refused message is not received again; the runtime has audited the refusal and keeps the Stream from Message creation on (ADR-0013).
+- **Failed** unlocks it (`PUT …/messages/<id>/<lock>`), so the next peek-lock is handed it again rather than after its lock lapses.
 
-## How a received message is acknowledged
-
-A receive peek-locks each message and completes none; it never receives and deletes. Every message it hands on is whole and stays locked until the runtime gives its verdict after the whole receive cycle (runtime-model section 5). Accepted completes it (`DELETE …/messages/<id>/<lock>`); Refused completes it too: dead-lettering is a settlement of the AMQP protocol and the SDKs, and the REST API this crate speaks has no dead-letter call, so a refused message is completed and not received again; the runtime has audited the refusal, and from Message creation on the Stream is kept in Xmip (ADR-0013). Failed unlocks it (`PUT …/messages/<id>/<lock>`), so the next peek-lock is handed it again rather than after the lock lapses. A crash before the verdict leaves the message to its lock's lapse: at-least-once, never a loss. The complete is the one the receive made until 2026-10-02; the unlock is one more request on a kept connection, made only for a failed cycle.
+A crash before the verdict leaves the message to its lock's lapse: at least once, never a loss.
 
 ## The deduplication key
 
-A keyed send (the key `Transport::send_from` is handed, `Outgoing::key`; built 2026-10-04) carries the Journey's identifier as the message's `MessageId`, in its `BrokerProperties` header, the same on every attempt on one Journey. A queue with duplicate detection on drops a message whose `MessageId` it has seen within its detection window; one without keeps both. An unkeyed `send` sends no `BrokerProperties`, and the namespace gives the message an id of its own. The in-process `Session` keeps the id a client chose, as it did.
+A keyed send (`Outgoing::key`) carries the Journey's identifier as the message's `MessageId`, in its `BrokerProperties` header, the same on every attempt on one Journey. A queue with duplicate detection on drops a message whose `MessageId` it has seen within its detection window; one without keeps both. An unkeyed send names no `MessageId`, and the namespace gives the message one of its own.
+
+## Security
+
+- **The wire.** On receive and on send, Xmip's Transport Layer Security (TLS) ([xmip-core-library-tls](https://github.com/xmip-io/xmip-core-library-tls), through the http technology's `tls` feature, which the service links) where the namespace's URL is `https://`; an `http://` URL, a stand-in's, is in the clear.
+- **What it presents.** A Shared Access Signature in the `Authorization` header of every request, sends and a receive's peek-locks, completes and unlocks alike (`Configured::FRAMES`). It is made from the Location's own `secret`, the key of the shared access policy `key_name` names (`Configured::OWN`), or from its Party's identity (ADR-0019 clause 3).
+  - [xmip-core-authenticate-azure-sas](https://github.com/xmip-io/xmip-core-authenticate-azure-sas), handed in by the build, makes the token through `http::signed`, naming the queue's URL; the crate holds no mechanism of its own (ADR-0068).
+  - Each request reads the key again, so a changed key needs no restart (ADR-0019, amendment 2026-10-29; ADR-0015, amendment 2026-11-25).
+  - A secret without a `key_name` refuses the Location as its node starts.
+  - The test far end (`Session`) admits through the module's inward side it is handed (`ServiceBusTransport::admitting`), and takes every request where handed none, as the loopback pair is.
+- **Not spoken yet.** Nothing open problem 278 lists for it.
 
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `key_name`, `queue`, `wait_seconds` and `timeout`, and `SCHEMES`, `azure-service-bus`; `key_name` is the Azure crate's, which this crate's declaration takes by that crate's own `declaration` feature, and `wait_seconds` is held to the crate's `MAX_WAIT`, built with the declaration. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — the http technology, and with it TLS — are behind the default feature, and `tls`, which is code, turns the default on with it. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check a Service Bus Location's settings, its `key_name` among them, though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings and the scheme `azure-service-bus`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). `key_name` is the Azure crate's (`azure::key_name`), taken through that crate's `declaration` feature, and `wait_seconds` is held to the crate's `MAX_WAIT`, 230, built with the declaration.
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `key_name` | both | optional | the shared access policy a signature is made under |
+| `queue` | both | required | the queue received from, and sent to by default |
+| `wait_seconds` | receive | optional | seconds a receive long-polls an empty queue, 0 to 230 |
+| `timeout` | both | optional | how long a silent namespace is waited on |
 
 ## Verification
 
