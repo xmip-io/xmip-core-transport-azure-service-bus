@@ -416,9 +416,9 @@ mod tests {
 
     #[test]
     fn a_send_location_sends_to_its_queue_and_a_target_naming_another_wins() {
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let location = "azure-service-bus://trade.servicebus.windows.net";
-        let given = [("queue".to_string(), Given::Text("orders".to_string()))];
+        let given = [given("queue", "orders")];
         let sent = ServiceBusTransport::open(location, Applies::Send, &given).expect("built");
         assert_eq!(
             sent.resolve(ServiceBusTransport::own_target(location)),
@@ -429,16 +429,13 @@ mod tests {
 
     #[test]
     fn service_bus_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(
-            ServiceBusTransport::SETTINGS.problems(),
-            Vec::<String>::new()
-        );
+        use xcore::settings::{Given, given};
+        ServiceBusTransport::SETTINGS.assert_sound();
         let namespace = "https://trade.servicebus.windows.net";
         let given = [
-            ("queue".to_string(), Given::Text("orders".to_string())),
+            given("queue", "orders"),
             ("wait_seconds".to_string(), Given::Integer(60)),
-            ("timeout".to_string(), Given::Text("90s".to_string())),
+            given("timeout", "90s"),
         ];
         let received =
             ServiceBusTransport::open(namespace, Applies::Receive, &given).expect("built");
@@ -548,16 +545,15 @@ mod tests {
 
     #[test]
     fn a_location_sends_and_receives_with_the_key_of_the_policy_it_names_from_its_secret() {
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         // A send; a peek-lock, the empty one after it; a complete.
         let session = node("http://x").admitting(admitting(&drawn)).session();
         let far_end = serve(session, listener, 4);
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let endpoint = format!("http://{address}");
         let kept = Arc::new(Kept::default());
-        let unnamed = [text("queue", "orders")];
+        let unnamed = [given("queue", "orders")];
         let refused = ServiceBusTransport::open(&endpoint, Applies::Send, &unnamed)
             .expect("built")
             .presenting(kept.presenting_in("partner-x.bus", SAS))
@@ -567,7 +563,7 @@ mod tests {
             !refused.retryable && refused.message.contains("\"key_name\""),
             "{refused}"
         );
-        let given = [text("queue", "orders"), text("key_name", "policy")];
+        let given = [given("queue", "orders"), given("key_name", "policy")];
         let near = ServiceBusTransport::open(&endpoint, Applies::Receive, &given)
             .expect("built")
             .timing_out_after(Duration::from_secs(2))
