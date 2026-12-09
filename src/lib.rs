@@ -263,13 +263,16 @@ impl Transport for ServiceBusTransport {
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
         let client = Arc::new(self.client()?);
         let queue_url = client.resource(&self.queue);
+        // One queue name, shared by every acknowledgement of the batch
+        // rather than copied for each message.
+        let queue: Arc<str> = Arc::from(self.queue.as_str());
         let mut arrived = Vec::new();
         while arrived.len() < MAX_MESSAGES.min(most) {
             let Some(locked) = client.peek_lock(&self.queue, self.wait)? else {
                 break;
             };
             let origin = format!("{queue_url}#{}", locked.id);
-            let (client, queue) = (Arc::clone(&client), self.queue.clone());
+            let (client, queue) = (Arc::clone(&client), Arc::clone(&queue));
             let (id, lock) = (locked.id, locked.lock_token);
             let acknowledgement = Acknowledgement::deferred(move |verdict| match verdict {
                 Verdict::Accepted | Verdict::Refused(_) => client.complete(&queue, &id, &lock),

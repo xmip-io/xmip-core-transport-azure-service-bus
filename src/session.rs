@@ -159,17 +159,22 @@ impl Session {
         let sequence = self.next;
         self.next = self.next.saturating_add(1);
         let id = chosen_id(&properties).unwrap_or_else(|| format!("{sequence:08x}-xmip"));
+        let sent = Taken::new(format!("{origin}#{id}"), request.body.clone());
         let held = Held {
-            id: id.clone(),
+            id,
             sequence,
             body: request.body.clone(),
             lock: None,
         };
-        self.queues.entry(queue.to_string()).or_default().push(held);
-        (
-            Event::Sent(Taken::new(format!("{origin}#{id}"), request.body.clone())),
-            Response::new(201),
-        )
+        // The queue's name is copied once, on its first message; the other
+        // calls only look it up.
+        match self.queues.get_mut(queue) {
+            Some(messages) => messages.push(held),
+            None => {
+                self.queues.insert(queue.to_string(), vec![held]);
+            }
+        }
+        (Event::Sent(sent), Response::new(201))
     }
 
     fn peek_lock(&mut self, queue: &str, origin: &str, request: &Request) -> (Event, Response) {
@@ -178,13 +183,15 @@ impl Session {
             .and_then(|w| w.parse().ok())
             .unwrap_or(0);
         let next = self.next;
-        let held = self.queues.entry(queue.to_string()).or_default();
-        let Some(message) = held.iter_mut().find(|m| m.lock.is_none()) else {
+        let unlocked = self
+            .queues
+            .get_mut(queue)
+            .and_then(|held| held.iter_mut().find(|m| m.lock.is_none()));
+        let Some(message) = unlocked else {
             return (locked(queue, None, wait), Response::new(204));
         };
         let lock = format!("lock-{next:08x}");
         self.next = next.saturating_add(1);
-        message.lock = Some(lock.clone());
         let properties = json!({
             "MessageId": message.id,
             "LockToken": lock,
@@ -199,19 +206,23 @@ impl Session {
                 &format!("{origin}/messages/{}/{lock}", message.id),
             )
             .body(&message.body);
+        message.lock = Some(lock);
         (locked(queue, Some(message.id.clone()), wait), response)
     }
 
     fn receive_and_delete(&mut self, queue: &str, origin: &str) -> (Event, Response) {
-        let held = self.queues.entry(queue.to_string()).or_default();
-        let Some(at) = held.iter().position(|m| m.lock.is_none()) else {
+        let removed = self.queues.get_mut(queue).and_then(|held| {
+            let at = held.iter().position(|m| m.lock.is_none())?;
+            Some(held.remove(at))
+        });
+        let Some(message) = removed else {
             return (locked(queue, None, 0), Response::new(204));
         };
-        let message = held.remove(at);
         let properties = json!({ "MessageId": message.id, "SequenceNumber": message.sequence });
-        let response = Response::new(200)
-            .header(BROKER_PROPERTIES, &properties.to_string())
-            .body(&message.body);
+        let response = Response {
+            body: message.body,
+            ..Response::new(200).header(BROKER_PROPERTIES, &properties.to_string())
+        };
         (
             Event::Completed(format!("{origin}#{}", message.id)),
             response,
@@ -219,11 +230,13 @@ impl Session {
     }
 
     fn complete(&mut self, queue: &str, origin: &str, locked: &str) -> (Event, Response) {
-        let held = self.queues.entry(queue.to_string()).or_default();
-        let Some(at) = under_lock(held, locked) else {
+        let removed = self.queues.get_mut(queue).and_then(|held| {
+            let at = under_lock(held, locked)?;
+            Some(held.remove(at))
+        });
+        let Some(message) = removed else {
             return refused(404, "40400: No such message under that lock");
         };
-        let message = held.remove(at);
         (
             Event::Completed(format!("{origin}#{}", message.id)),
             Response::new(200),
@@ -233,8 +246,11 @@ impl Session {
     /// Unlock: the message stays on the queue, offered to the next
     /// peek-lock, as the service abandons it.
     fn unlock(&mut self, queue: &str, origin: &str, locked: &str) -> (Event, Response) {
-        let held = self.queues.entry(queue.to_string()).or_default();
-        let Some(message) = under_lock(held, locked).and_then(|at| held.get_mut(at)) else {
+        let abandoned = self.queues.get_mut(queue).and_then(|held| {
+            let at = under_lock(held, locked)?;
+            held.get_mut(at)
+        });
+        let Some(message) = abandoned else {
             return refused(404, "40400: No such message under that lock");
         };
         message.lock = None;

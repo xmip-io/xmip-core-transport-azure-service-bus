@@ -16,6 +16,7 @@
 //! long as that module says. Until 2026-12-04 the signer was `azure::sas`,
 //! both sides.
 
+use std::fmt::NumBuffer;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -119,8 +120,9 @@ impl Client {
     /// could not be reached, or answered a message with no id or lock
     /// token.
     pub fn peek_lock(&self, queue: &str, wait: u8) -> Result<Option<Locked>> {
+        let mut seconds = NumBuffer::new();
         let request = Request::new("POST", format!("/{queue}/messages/head"))
-            .query("timeout", &wait.min(MAX_WAIT).to_string());
+            .query("timeout", wait.min(MAX_WAIT).format_into(&mut seconds));
         let answer = self.call(queue, request)?;
         if answer.status == 204 {
             return Ok(None);
