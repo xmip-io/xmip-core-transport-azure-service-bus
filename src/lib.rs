@@ -361,9 +361,8 @@ impl Configured for ServiceBusTransport {
 mod tests {
     use super::*;
     use azure::signing::SAS;
+    use http::fixture::serving;
     use std::assert_matches;
-    use std::net::TcpListener;
-    use std::thread::JoinHandle;
     use transport::Taken;
     use transport::loopback::Loopback;
     use transport::secured::Kept;
@@ -436,17 +435,6 @@ mod tests {
         assert!(refused.message.contains("\"wait_seconds\""), "{refused}");
     }
 
-    fn serve(
-        mut session: Session,
-        listener: TcpListener,
-        requests: usize,
-    ) -> JoinHandle<(Session, Vec<Event>)> {
-        std::thread::spawn(move || {
-            let events = Vec::from_fn(requests, |_| session.serve_one(&listener).expect("served"));
-            (session, events)
-        })
-    }
-
     #[test]
     fn an_accepted_or_refused_message_is_completed_and_a_failed_one_is_received_again() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
@@ -457,7 +445,7 @@ mod tests {
         // Three sends; three peek-locks and the one that finds nothing left
         // unlocked; a complete, an unlock and a complete; a peek-lock, the
         // empty one, a complete.
-        let far_end = serve(near.session(), listener, 13);
+        let far_end = serving(near.session(), listener, 13, Session::serve_one);
         near.send("", b"UNA:+.? '").expect("its own queue");
         near.send("orders", &[0, 0xff, b'\r', b'\n'])
             .expect("a queue name");
@@ -509,7 +497,7 @@ mod tests {
     fn a_wrong_key_is_refused_with_service_buss_own_status_and_the_reason() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let session = node("http://x").admitting(admitting("secret")).session();
-        let far_end = serve(session, listener, 1);
+        let far_end = serving(session, listener, 1, Session::serve_one);
         let failure = node(&format!("http://{address}"))
             .presenting(presenting("d3Jvbmc="))
             .expect("presents")
@@ -528,7 +516,7 @@ mod tests {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         // A send; a peek-lock, the empty one after it; a complete.
         let session = node("http://x").admitting(admitting(&drawn)).session();
-        let far_end = serve(session, listener, 4);
+        let far_end = serving(session, listener, 4, Session::serve_one);
         let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let endpoint = format!("http://{address}");
         let kept = Arc::new(Kept::default());
