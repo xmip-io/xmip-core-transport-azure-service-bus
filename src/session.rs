@@ -71,6 +71,18 @@ pub struct Session {
     timeout: Option<Duration>,
 }
 
+/// What admits each request has nothing to show but that it is there.
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("admitting", &self.admit.is_some())
+            .field("queues", &self.queues.len())
+            .field("next", &self.next)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Session {
     /// Answer the requests `admit` admits, each by the mechanism its
     /// `Authorization` names; every request where it is handed none.
@@ -111,7 +123,7 @@ impl Session {
     pub fn serve_one(&mut self, listener: &TcpListener) -> Result<Event> {
         // A far end holds no Clock: its one request counts on the
         // operating system's.
-        let clock = std::sync::Arc::new(xcore::SystemClock);
+        let clock = Arc::new(xcore::SystemClock);
         server::serve_one(listener, self.timeout, clock, |request| {
             self.answer(request)
         })
@@ -123,7 +135,7 @@ impl Session {
         {
             return refused(401, &failure.message);
         }
-        let path = request.path.strip_prefix('/').unwrap_or(&request.path);
+        let path = request.path.trim_prefix('/');
         let Some((queue, rest)) = path.rsplit_once("/messages") else {
             return refused(404, "40400: Not a queue's messages");
         };
@@ -150,7 +162,7 @@ impl Session {
             Err(failure) => return refused(400, &format!("40000: {}", failure.message)),
         };
         let sequence = self.next;
-        self.next += 1;
+        self.next = self.next.saturating_add(1);
         let id = chosen_id(&properties).unwrap_or_else(|| format!("{sequence:08x}-xmip"));
         let held = Held {
             id: id.clone(),
@@ -176,7 +188,7 @@ impl Session {
             return (locked(queue, None, wait), Response::new(204));
         };
         let lock = format!("lock-{next:08x}");
-        self.next += 1;
+        self.next = next.saturating_add(1);
         message.lock = Some(lock.clone());
         let properties = json!({
             "MessageId": message.id,
@@ -227,12 +239,12 @@ impl Session {
     /// peek-lock, as the service abandons it.
     fn unlock(&mut self, queue: &str, origin: &str, locked: &str) -> (Event, Response) {
         let held = self.queues.entry(queue.to_string()).or_default();
-        let Some(at) = under_lock(held, locked) else {
+        let Some(message) = under_lock(held, locked).and_then(|at| held.get_mut(at)) else {
             return refused(404, "40400: No such message under that lock");
         };
-        held[at].lock = None;
+        message.lock = None;
         (
-            Event::Abandoned(format!("{origin}#{}", held[at].id)),
+            Event::Abandoned(format!("{origin}#{}", message.id)),
             Response::new(200),
         )
     }

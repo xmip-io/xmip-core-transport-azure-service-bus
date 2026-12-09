@@ -42,6 +42,7 @@ pub struct Locked {
     pub headers: Vec<(String, String)>,
 }
 
+#[derive(Debug)]
 pub struct Client {
     namespace: String,
     endpoint: Endpoint,
@@ -133,7 +134,10 @@ impl Client {
         Ok(Some(Locked {
             id: named("MessageId")?,
             lock_token: named("LockToken")?,
-            sequence: properties["SequenceNumber"].as_u64().unwrap_or(0),
+            sequence: properties
+                .get("SequenceNumber")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
             body: answer.body,
             headers: answer.headers,
         }))
@@ -164,7 +168,8 @@ impl Client {
 
     fn call(&self, queue: &str, request: Request) -> Result<Response> {
         let request = request.header("Host", &self.endpoint.authority());
-        let length = u64::try_from(request.body.len()).unwrap_or(u64::MAX);
+        let length = u64::try_from(request.body.len())
+            .map_err(|over| protocol_error(format!("a body a u64 cannot count: {over}")))?;
         let signed = self.signer.sign(&self.resource(queue), request, length)?;
         let answer =
             self.connections
@@ -206,9 +211,7 @@ mod tests {
         let admit = http::fixture::admitting(SAS[0], "policy", &key);
         let far_end = std::thread::spawn(move || {
             let mut session = Session::new(Some(admit)).timing_out_after(Duration::from_secs(2));
-            let events: Vec<Event> = (0..6)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
+            let events = Vec::from_fn(6, |_| session.serve_one(&listener).expect("served"));
             (session, events)
         });
         let client = Client::new(&format!("http://{address}/"), "policy", Some(presenting))
@@ -229,7 +232,7 @@ mod tests {
             .expect("locked")
             .expect("a message");
         assert_eq!(second.body, [0, 0xff, b'\n']);
-        assert!(client.peek_lock("orders", 0).expect("none").is_none());
+        assert_matches!(client.peek_lock("orders", 0), Ok(None));
         client
             .complete("orders", &first.id, &first.lock_token)
             .expect("completed");
@@ -276,7 +279,7 @@ mod tests {
         );
         let nobody = Client::new("http://127.0.0.1:1", "p", None).expect("ok");
         assert!(nobody.send("q", b"x", None).expect_err("nobody").retryable);
-        assert!(Client::new("ns.local", "p", None).is_err());
+        assert_matches!(Client::new("ns.local", "p", None), Err(_));
         assert_eq!(
             client.resource("orders"),
             format!("http://{address}/orders")

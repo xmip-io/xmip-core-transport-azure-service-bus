@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads bytes a Party sent: a length or offset that does not fit is refused, \
+                  never a panic; a test indexes what it checked, and its panic is its failure"
+    )
+)]
 
 //! Streams that arrive as messages on a Service Bus queue. One message is
 //! one Stream, its id kept beside it.
@@ -18,6 +27,7 @@
 //! properties.rs  the BrokerProperties header, both ways
 //! client.rs      Xmip's side: send, peek-lock, complete, unlock
 //! session.rs     the far end a test or the System Tests run on loopback
+//! loopback.rs    both ends of one exchange on this machine (ADR-0051)
 //! ```
 //!
 //! The endpoint and HTTP itself come from the http
@@ -44,7 +54,7 @@
 //! its fragment. A send target is a queue name under this transport's
 //! namespace, or empty for its own queue.
 //!
-//! The transport is its own far end (ADR-0051): [`Loopback`] stands the
+//! The transport is its own far end (ADR-0051): its `Loopback` stands the
 //! session up at the endpoint's authority and takes the one send.
 //!
 //! **Built with its `declaration` feature alone** the crate is
@@ -55,12 +65,12 @@ pub mod client;
 #[cfg(feature = "declaration")]
 pub mod declaration;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
 pub mod properties;
 #[cfg(feature = "default")]
 pub mod session;
 
-#[cfg(feature = "default")]
-use std::net::TcpListener;
 #[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
@@ -71,17 +81,15 @@ pub use client::{Client, Locked};
 #[cfg(feature = "default")]
 use http::endpoint::Connections;
 #[cfg(feature = "default")]
-use net::{Endpoint, ceiling};
+use net::ceiling;
 #[cfg(feature = "default")]
 pub use session::{Event, Session};
 #[cfg(feature = "default")]
-use transport::error::{Result, protocol_error};
+use transport::admit::Admit;
 #[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
+use transport::error::Result;
 #[cfg(feature = "default")]
 use transport::{Acknowledgement, Arrived, Configured, Directions, Headers, Transport, Verdict};
-#[cfg(feature = "default")]
-use transport::{ArrivalIdentity, admit::Admit, listening::Listening, socket};
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
@@ -101,13 +109,6 @@ pub const MAX_WAIT: u8 = 230;
 /// The most messages one receive hands back.
 #[cfg(feature = "default")]
 pub const MAX_MESSAGES: usize = 10;
-
-/// What the loopback pair agrees on: one queue and one policy, the
-/// requests unsigned as the pair is handed no identity.
-#[cfg(feature = "default")]
-const LOOPBACK_QUEUE: &str = "orders";
-#[cfg(feature = "default")]
-const LOOPBACK_POLICY: &str = "RootManageSharedAccessKey";
 
 #[cfg(feature = "default")]
 #[derive(Clone)]
@@ -129,6 +130,23 @@ pub struct ServiceBusTransport {
     /// What the far end admits a request by; every request where it is
     /// handed none.
     admit: Option<Arc<dyn Admit>>,
+}
+
+/// What admits each request has nothing to show but that it is there.
+#[cfg(feature = "default")]
+impl std::fmt::Debug for ServiceBusTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceBusTransport")
+            .field("endpoint", &self.endpoint)
+            .field("queue", &self.queue)
+            .field("policy", &self.policy)
+            .field("wait", &self.wait)
+            .field("timeout", &self.timeout)
+            .field("connections", &self.connections)
+            .field("presenting", &self.presenting)
+            .field("admitting", &self.admit.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -333,54 +351,9 @@ impl Configured for ServiceBusTransport {
 
     /// The connections its clients share, an HTTP/2 one's frames in a span
     /// counted on `clock`, its node's (ADR-0068, amendment 2026-11-16).
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
+    fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
         self.connections = self.connections.timed_by(clock);
         self
-    }
-}
-
-#[cfg(feature = "default")]
-impl ServiceBusTransport {
-    /// Both ends on this machine: an ephemeral local port, one policy, no
-    /// identity and nothing to admit by, the loopback timeout.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("http://127.0.0.1:0", LOOPBACK_QUEUE)
-            .with_policy(LOOPBACK_POLICY)
-            .timing_out_after(LOOPBACK_TIMEOUT)
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for ServiceBusTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed("the queue delivers it: its properties say who sent it")
-    }
-
-    fn ceiling(&self) -> Option<usize> {
-        Some(ceiling())
-    }
-
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        let mut session = self.session();
-        Ok(Box::new(Listening::new(
-            move |listener: &TcpListener| match session.serve_one(listener)? {
-                Event::Sent(arrived) => Ok(arrived),
-                Event::Refused(code) => Err(protocol_error(format!("the session refused: {code}"))),
-                other => Err(protocol_error(format!("not a send: {other:?}"))),
-            },
-            socket::bind_tcp(&Endpoint::parse(&self.endpoint)?.address())?,
-        )))
-    }
-
-    /// Send the payload as one message, from a fresh near end signing as
-    /// this transport does, at the namespace on `address`.
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        let near = Self {
-            endpoint: format!("http://{address}"),
-            ..self.clone()
-        };
-        near.send("", payload)
     }
 }
 
@@ -389,9 +362,12 @@ mod tests {
     use super::*;
     use azure::signing::SAS;
     use std::assert_matches;
+    use std::net::TcpListener;
     use std::thread::JoinHandle;
     use transport::Taken;
+    use transport::loopback::Loopback;
     use transport::secured::Kept;
+    use transport::socket;
     use xcore::settings::Applies;
 
     fn node(endpoint: &str) -> ServiceBusTransport {
@@ -448,8 +424,9 @@ mod tests {
         );
         assert_eq!(received.wait, 60);
         assert_eq!(received.timeout, Some(Duration::from_secs(90)));
-        assert!(
-            received.presenting.is_none(),
+        assert_matches!(
+            received.presenting,
+            None,
             "the key is the Location's secret"
         );
         let Err(refused) = ServiceBusTransport::open(namespace, Applies::Send, &given[1..]) else {
@@ -465,9 +442,7 @@ mod tests {
         requests: usize,
     ) -> JoinHandle<(Session, Vec<Event>)> {
         std::thread::spawn(move || {
-            let events = (0..requests)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
+            let events = Vec::from_fn(requests, |_| session.serve_one(&listener).expect("served"));
             (session, events)
         })
     }
@@ -561,8 +536,7 @@ mod tests {
         let refused = ServiceBusTransport::open(&endpoint, Applies::Send, &unnamed)
             .expect("built")
             .presenting(kept.presenting_in("partner-x.bus", SAS))
-            .err()
-            .expect("a secret with no policy is refused");
+            .expect_err("a secret with no policy is refused");
         assert!(
             !refused.retryable && refused.message.contains("\"key_name\""),
             "{refused}"
@@ -630,28 +604,16 @@ mod tests {
         );
         assert_eq!(loopback.name(), "azure-service-bus");
         assert_eq!(loopback.ceiling(), Some(ceiling()));
-        assert!(loopback.refuses(&[0xff]).is_none());
-    }
-
-    /// The System Tests' edge payloads, written here so the crate does not
-    /// depend on them, and one at the brim.
-    fn edge_payloads() -> Vec<(&'static str, Vec<u8>)> {
-        vec![
-            ("empty", Vec::new()),
-            ("one byte", vec![0x2a]),
-            ("every byte", (0..=255).collect()),
-            ("nul run", vec![0; 512]),
-            ("high bytes", vec![0xff; 512]),
-            ("crlf storm", b"\r\n".repeat(400)),
-            ("the brim", vec![b'x'; ceiling()]),
-        ]
+        assert_matches!(loopback.refuses(&[0xff]), None);
     }
 
     #[test]
     fn the_loopback_returns_the_edge_payloads_whole_and_refuses_over_the_brim() {
         let loopback = ServiceBusTransport::loopback();
-        for (name, payload) in edge_payloads() {
-            assert!(loopback.refuses(&payload).is_none(), "{name}");
+        let mut edges = transport::payload::edge_payloads();
+        edges.push(("the brim", vec![b'x'; ceiling()]));
+        for (name, payload) in edges {
+            assert_matches!(loopback.refuses(&payload), None, "{name}");
             let arrived = loopback.round(&payload).expect(name);
             assert_eq!(arrived.bytes, payload, "{name}");
         }
