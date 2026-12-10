@@ -6,7 +6,7 @@ A Location's address is the namespace's URL behind the scheme, `azure-service-bu
 
 A message is bytes, gathered whole, 256 KiB at most (`ceiling`, the Standard tier's). A receive takes up to ten (`MAX_MESSAGES`), each peek-locked by `POST …/messages/head`, long-polling an empty queue for up to `wait_seconds`; its headers, `BrokerProperties` among them, travel beside it. A send is one `POST …/messages`.
 
-What a namespace's answers mean comes from [xmip-core-transport-azure](https://github.com/xmip-io/xmip-core-transport-azure), shared by every Azure technology (ADR-0044, amendment 2026-09-24). HTTP and the kept connections (`http::endpoint::Connections`, HTTP/1.1) are [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http)'s.
+The namespace each request goes to, signed for the queue's URL and its answer judged (`azure::namespace::Namespace`), comes from [xmip-core-transport-azure](https://github.com/xmip-io/xmip-core-transport-azure), shared by every Azure technology (ADR-0044, amendment 2026-09-24). HTTP and the kept connections (`http::endpoint::Connections`, HTTP/1.1) are [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http)'s.
 
 ## Acknowledgement
 

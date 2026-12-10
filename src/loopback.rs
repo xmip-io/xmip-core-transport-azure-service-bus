@@ -11,10 +11,10 @@ use transport::{ArrivalIdentity, Configured, Transport, socket};
 
 use crate::{Event, ServiceBusTransport, ceiling};
 
-/// What the loopback pair agrees on: one queue and one policy, the
-/// requests unsigned as the pair is handed no identity.
+/// What the loopback pair agrees on: one queue, under the policy a
+/// namespace is made with (`azure::key_name::ROOT_POLICY`), the requests
+/// unsigned as the pair is handed no identity.
 const LOOPBACK_QUEUE: &str = "orders";
-const LOOPBACK_POLICY: &str = "RootManageSharedAccessKey";
 
 impl ServiceBusTransport {
     /// Both ends on this machine: an ephemeral local port, one policy, no
@@ -22,7 +22,7 @@ impl ServiceBusTransport {
     #[must_use]
     pub fn loopback() -> Self {
         Self::new("http://127.0.0.1:0", LOOPBACK_QUEUE)
-            .with_policy(LOOPBACK_POLICY)
+            .with_policy(azure::key_name::ROOT_POLICY)
             .timing_out_after(LOOPBACK_TIMEOUT)
     }
 }

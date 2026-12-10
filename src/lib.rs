@@ -30,12 +30,15 @@
 //! loopback.rs    both ends of one exchange on this machine (ADR-0051)
 //! ```
 //!
-//! The endpoint and HTTP itself come from the http
-//! technology; the namespace's error and judgment from the Azure crate,
-//! the flat XML scan from the capability (ADR-0044). The signature and the
-//! error lived here until 2026-09-14, imported sideways by
-//! azure-event-hubs, and in the http technology until the owner's ruling
-//! of 2026-09-22: what Azure speaks is the Azure crate's to share.
+//! HTTP itself comes from the http technology; the namespace each request
+//! goes to, signed for its queue and its answer judged
+//! (`azure::namespace::Namespace`), and the namespace's error from the
+//! Azure crate, the flat XML scan from the capability (ADR-0044). The
+//! signature and the error lived here until 2026-09-14, imported sideways
+//! by azure-event-hubs, and in the http technology until the owner's
+//! ruling of 2026-09-22: what Azure speaks is the Azure crate's to share.
+//! Until 2026-12-10 the client held the namespace's URL, signer and
+//! connections itself.
 //!
 //! The Shared Access Signature is the identity's presenter's: the Location
 //! presents an identity, the build hands in the mechanism's module
@@ -76,6 +79,8 @@ use std::sync::Arc;
 #[cfg(feature = "default")]
 use std::time::Duration;
 
+#[cfg(feature = "default")]
+use azure::namespace::Namespace;
 #[cfg(feature = "default")]
 pub use client::{Client, Locked};
 #[cfg(feature = "default")]
@@ -201,12 +206,13 @@ impl ServiceBusTransport {
     /// # Errors
     /// Where the endpoint is not an HTTP URL.
     pub fn client(&self) -> Result<Client> {
-        let client = Client::new(&self.endpoint, &self.policy, self.presenting.clone())?;
-        let client = client.sharing(self.connections.clone());
-        Ok(match self.timeout {
-            Some(timeout) => client.timing_out_after(timeout),
-            None => client,
-        })
+        let presenting = self.presenting.clone();
+        let namespace = Namespace::new(client::SERVICE, &self.endpoint, &self.policy, presenting)?
+            .sharing(self.connections.clone());
+        Ok(Client::new(match self.timeout {
+            Some(timeout) => namespace.timing_out_after(timeout),
+            None => namespace,
+        }))
     }
 
     /// A far end that admits by what this transport is handed, for a test
@@ -262,7 +268,7 @@ impl Transport for ServiceBusTransport {
     /// peek-lock is handed it again.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
         let client = Arc::new(self.client()?);
-        let queue_url = client.resource(&self.queue);
+        let queue_url = client.namespace().resource(&self.queue);
         // One queue name, shared by every acknowledgement of the batch
         // rather than copied for each message.
         let queue: Arc<str> = Arc::from(self.queue.as_str());

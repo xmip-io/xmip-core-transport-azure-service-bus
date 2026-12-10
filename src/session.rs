@@ -9,12 +9,13 @@
 //! `BrokerProperties` for a peek-lock and 204 where the queue is empty, 200
 //! for a complete and for an unlock, the XML error with its subcode, the
 //! mechanism's words where it refused. It checks no token itself
-//! (`azure::signing::admitted`); until 2026-12-04 it verified one with
+//! (`azure::signing::refusing`); until 2026-12-04 it verified one with
 //! `azure::sas`. A peek-lock that finds nothing answers at once and
 //! records the wait it was asked for rather than holding the connection; a
 //! locked message stays on the queue until it is completed, as the service
 //! keeps it, and is offered again once it is unlocked. The namespace an
-//! origin names is the one the request's `Host` reaches.
+//! origin names is the one the request's `Host` reaches
+//! (`azure::namespace::origin`).
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -125,16 +126,14 @@ impl Session {
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        if let Some(admit) = &self.admit
-            && let Err(failure) = azure::signing::admitted(admit.as_ref(), request)
-        {
-            return refused(401, &failure.message);
+        if let Some(why) = azure::signing::refusing(self.admit.as_deref(), request) {
+            return refused(401, &why);
         }
         let path = request.path.trim_prefix('/');
         let Some((queue, rest)) = path.rsplit_once("/messages") else {
             return refused(404, "40400: Not a queue's messages");
         };
-        let origin = origin(request, queue);
+        let origin = namespace::origin(request, queue).to_string();
         match (request.method.as_str(), rest) {
             ("POST", "") => self.send(queue, &origin, request),
             ("POST", "/head") => self.peek_lock(queue, &origin, request),
@@ -266,13 +265,6 @@ fn under_lock(held: &[Held], locked: &str) -> Option<usize> {
     let (id, lock) = locked.strip_prefix('/')?.split_once('/')?;
     held.iter()
         .position(|m| m.id == id && m.lock.as_deref() == Some(lock))
-}
-
-/// The queue `queue` as an origin names it: the namespace the request's
-/// `Host` reaches, then the queue's path.
-fn origin(request: &Request, queue: &str) -> String {
-    let host = request.header_value("host").unwrap_or_default();
-    format!("http://{host}/{queue}")
 }
 
 fn locked(queue: &str, id: Option<String>, wait: u8) -> Event {
