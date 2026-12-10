@@ -18,18 +18,22 @@ transport = { workspace = true }
 # The settings this technology declares (xcore::settings), read through
 # transport::Configured (ADR-0064, amendment 2026-09-26).
 xcore = { workspace = true }
-# The endpoint parser, the request and its answer, and
-# TLS behind the `tls` feature — one TLS stack in the estate, the http
-# technology's (ADR-0033).
+# The connections the transport keeps for every client it makes
+# (`http::endpoint::Connections`), the far end's one request
+# (`http::server`), and TLS behind the `tls` feature — one TLS stack in the
+# estate, the http technology's (ADR-0033).
 http = { workspace = true, optional = true }
 # HTTP/1.1 on the wire (`net::http`) and the URL an endpoint is
 # (`net::Endpoint`): the one codec every technology riding on HTTP calls.
 net = { workspace = true, optional = true }
-# The forms a Shared Access Signature goes out in, the admission a far end
-# reads (`azure::signing`), and the judgement of a namespace's answers,
-# which this crate carried with its HMAC-SHA256 and base64 until
-# 2026-09-14; what Azure speaks is the Azure crate's (ADR-0044, the owner's
-# ruling of 2026-09-22). The signature itself is the presenter's,
+# The namespace each request goes to, signed for its queue and its answer
+# judged (`azure::namespace::Namespace`), which this crate's client held
+# until 2026-12-10; the forms a Shared Access Signature goes out in, the
+# refusal a far end reads (`azure::signing`), the error and origin it
+# answers, and the policy a loopback pair signs under. The judgement this
+# crate carried with its HMAC-SHA256 and base64 until 2026-09-14; what
+# Azure speaks is the Azure crate's (ADR-0044, the owner's ruling of
+# 2026-09-22). The signature itself is the presenter's,
 # xmip-core-authenticate-azure-sas, handed in by the build (ADR-0068). Its
 # declaration alone where this crate is (`key_name::key_name`).
 azure = { workspace = true, default-features = false }

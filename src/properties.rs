@@ -50,12 +50,13 @@ fn parse(header: Option<&str>) -> Result<Value> {
 /// One string property, where `properties` has it.
 #[must_use]
 pub fn property<'a>(properties: &'a Value, name: &str) -> Option<&'a str> {
-    properties[name].as_str()
+    properties.get(name).and_then(Value::as_str)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn broker_properties_travel_in_one_header_and_read_back_or_are_refused() {
@@ -73,7 +74,13 @@ mod tests {
             property(&properties_in(&response).expect("an object"), "LockToken"),
             Some("lt")
         );
-        assert!(properties_of(&Request::new("GET", "/").header(BROKER_PROPERTIES, "[]")).is_err());
-        assert!(properties_of(&Request::new("GET", "/").header(BROKER_PROPERTIES, "{")).is_err());
+        assert_matches!(
+            properties_of(&Request::new("GET", "/").header(BROKER_PROPERTIES, "[]")),
+            Err(_)
+        );
+        assert_matches!(
+            properties_of(&Request::new("GET", "/").header(BROKER_PROPERTIES, "{")),
+            Err(_)
+        );
     }
 }

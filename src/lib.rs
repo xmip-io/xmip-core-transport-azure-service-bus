@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads bytes a Party sent: a length or offset that does not fit is refused, \
+                  never a panic; a test indexes what it checked, and its panic is its failure"
+    )
+)]
 
 //! Streams that arrive as messages on a Service Bus queue. One message is
 //! one Stream, its id kept beside it.
@@ -18,14 +27,18 @@
 //! properties.rs  the BrokerProperties header, both ways
 //! client.rs      Xmip's side: send, peek-lock, complete, unlock
 //! session.rs     the far end a test or the System Tests run on loopback
+//! loopback.rs    both ends of one exchange on this machine (ADR-0051)
 //! ```
 //!
-//! The endpoint and HTTP itself come from the http
-//! technology; the namespace's error and judgment from the Azure crate,
-//! the flat XML scan from the capability (ADR-0044). The signature and the
-//! error lived here until 2026-09-14, imported sideways by
-//! azure-event-hubs, and in the http technology until the owner's ruling
-//! of 2026-09-22: what Azure speaks is the Azure crate's to share.
+//! HTTP itself comes from the http technology; the namespace each request
+//! goes to, signed for its queue and its answer judged
+//! (`azure::namespace::Namespace`), and the namespace's error from the
+//! Azure crate, the flat XML scan from the capability (ADR-0044). The
+//! signature and the error lived here until 2026-09-14, imported sideways
+//! by azure-event-hubs, and in the http technology until the owner's
+//! ruling of 2026-09-22: what Azure speaks is the Azure crate's to share.
+//! Until 2026-12-10 the client held the namespace's URL, signer and
+//! connections itself.
 //!
 //! The Shared Access Signature is the identity's presenter's: the Location
 //! presents an identity, the build hands in the mechanism's module
@@ -44,7 +57,7 @@
 //! its fragment. A send target is a queue name under this transport's
 //! namespace, or empty for its own queue.
 //!
-//! The transport is its own far end (ADR-0051): [`Loopback`] stands the
+//! The transport is its own far end (ADR-0051): its `Loopback` stands the
 //! session up at the endpoint's authority and takes the one send.
 //!
 //! **Built with its `declaration` feature alone** the crate is
@@ -55,33 +68,33 @@ pub mod client;
 #[cfg(feature = "declaration")]
 pub mod declaration;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
 pub mod properties;
 #[cfg(feature = "default")]
 pub mod session;
 
-#[cfg(feature = "default")]
-use std::net::TcpListener;
 #[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
 use std::time::Duration;
 
 #[cfg(feature = "default")]
+use azure::namespace::Namespace;
+#[cfg(feature = "default")]
 pub use client::{Client, Locked};
 #[cfg(feature = "default")]
 use http::endpoint::Connections;
 #[cfg(feature = "default")]
-use net::{Endpoint, ceiling};
+use net::ceiling;
 #[cfg(feature = "default")]
 pub use session::{Event, Session};
 #[cfg(feature = "default")]
-use transport::error::{Result, protocol_error};
+use transport::admit::Admit;
 #[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
+use transport::error::Result;
 #[cfg(feature = "default")]
 use transport::{Acknowledgement, Arrived, Configured, Directions, Headers, Transport, Verdict};
-#[cfg(feature = "default")]
-use transport::{ArrivalIdentity, admit::Admit, listening::Listening, socket};
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
@@ -101,13 +114,6 @@ pub const MAX_WAIT: u8 = 230;
 /// The most messages one receive hands back.
 #[cfg(feature = "default")]
 pub const MAX_MESSAGES: usize = 10;
-
-/// What the loopback pair agrees on: one queue and one policy, the
-/// requests unsigned as the pair is handed no identity.
-#[cfg(feature = "default")]
-const LOOPBACK_QUEUE: &str = "orders";
-#[cfg(feature = "default")]
-const LOOPBACK_POLICY: &str = "RootManageSharedAccessKey";
 
 #[cfg(feature = "default")]
 #[derive(Clone)]
@@ -129,6 +135,23 @@ pub struct ServiceBusTransport {
     /// What the far end admits a request by; every request where it is
     /// handed none.
     admit: Option<Arc<dyn Admit>>,
+}
+
+/// What admits each request has nothing to show but that it is there.
+#[cfg(feature = "default")]
+impl std::fmt::Debug for ServiceBusTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceBusTransport")
+            .field("endpoint", &self.endpoint)
+            .field("queue", &self.queue)
+            .field("policy", &self.policy)
+            .field("wait", &self.wait)
+            .field("timeout", &self.timeout)
+            .field("connections", &self.connections)
+            .field("presenting", &self.presenting)
+            .field("admitting", &self.admit.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -183,12 +206,13 @@ impl ServiceBusTransport {
     /// # Errors
     /// Where the endpoint is not an HTTP URL.
     pub fn client(&self) -> Result<Client> {
-        let client = Client::new(&self.endpoint, &self.policy, self.presenting.clone())?;
-        let client = client.sharing(self.connections.clone());
-        Ok(match self.timeout {
-            Some(timeout) => client.timing_out_after(timeout),
-            None => client,
-        })
+        let presenting = self.presenting.clone();
+        let namespace = Namespace::new(client::SERVICE, &self.endpoint, &self.policy, presenting)?
+            .sharing(self.connections.clone());
+        Ok(Client::new(match self.timeout {
+            Some(timeout) => namespace.timing_out_after(timeout),
+            None => namespace,
+        }))
     }
 
     /// A far end that admits by what this transport is handed, for a test
@@ -244,14 +268,17 @@ impl Transport for ServiceBusTransport {
     /// peek-lock is handed it again.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
         let client = Arc::new(self.client()?);
-        let queue_url = client.resource(&self.queue);
+        let queue_url = client.namespace().resource(&self.queue);
+        // One queue name, shared by every acknowledgement of the batch
+        // rather than copied for each message.
+        let queue: Arc<str> = Arc::from(self.queue.as_str());
         let mut arrived = Vec::new();
         while arrived.len() < MAX_MESSAGES.min(most) {
             let Some(locked) = client.peek_lock(&self.queue, self.wait)? else {
                 break;
             };
             let origin = format!("{queue_url}#{}", locked.id);
-            let (client, queue) = (Arc::clone(&client), self.queue.clone());
+            let (client, queue) = (Arc::clone(&client), Arc::clone(&queue));
             let (id, lock) = (locked.id, locked.lock_token);
             let acknowledgement = Acknowledgement::deferred(move |verdict| match verdict {
                 Verdict::Accepted | Verdict::Refused(_) => client.complete(&queue, &id, &lock),
@@ -333,54 +360,9 @@ impl Configured for ServiceBusTransport {
 
     /// The connections its clients share, an HTTP/2 one's frames in a span
     /// counted on `clock`, its node's (ADR-0068, amendment 2026-11-16).
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
+    fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
         self.connections = self.connections.timed_by(clock);
         self
-    }
-}
-
-#[cfg(feature = "default")]
-impl ServiceBusTransport {
-    /// Both ends on this machine: an ephemeral local port, one policy, no
-    /// identity and nothing to admit by, the loopback timeout.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("http://127.0.0.1:0", LOOPBACK_QUEUE)
-            .with_policy(LOOPBACK_POLICY)
-            .timing_out_after(LOOPBACK_TIMEOUT)
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for ServiceBusTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed("the queue delivers it: its properties say who sent it")
-    }
-
-    fn ceiling(&self) -> Option<usize> {
-        Some(ceiling())
-    }
-
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        let mut session = self.session();
-        Ok(Box::new(Listening::new(
-            move |listener: &TcpListener| match session.serve_one(listener)? {
-                Event::Sent(arrived) => Ok(arrived),
-                Event::Refused(code) => Err(protocol_error(format!("the session refused: {code}"))),
-                other => Err(protocol_error(format!("not a send: {other:?}"))),
-            },
-            socket::bind_tcp(&Endpoint::parse(&self.endpoint)?.address())?,
-        )))
-    }
-
-    /// Send the payload as one message, from a fresh near end signing as
-    /// this transport does, at the namespace on `address`.
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        let near = Self {
-            endpoint: format!("http://{address}"),
-            ..self.clone()
-        };
-        near.send("", payload)
     }
 }
 
@@ -388,10 +370,12 @@ impl Loopback for ServiceBusTransport {
 mod tests {
     use super::*;
     use azure::signing::SAS;
+    use http::fixture::serving;
     use std::assert_matches;
-    use std::thread::JoinHandle;
     use transport::Taken;
+    use transport::loopback::Loopback;
     use transport::secured::Kept;
+    use transport::socket;
     use xcore::settings::Applies;
 
     fn node(endpoint: &str) -> ServiceBusTransport {
@@ -445,8 +429,9 @@ mod tests {
         );
         assert_eq!(received.wait, 60);
         assert_eq!(received.timeout, Some(Duration::from_secs(90)));
-        assert!(
-            received.presenting.is_none(),
+        assert_matches!(
+            received.presenting,
+            None,
             "the key is the Location's secret"
         );
         let Err(refused) = ServiceBusTransport::open(namespace, Applies::Send, &given[1..]) else {
@@ -454,19 +439,6 @@ mod tests {
         };
         assert!(refused.message.contains("\"queue\""), "{refused}");
         assert!(refused.message.contains("\"wait_seconds\""), "{refused}");
-    }
-
-    fn serve(
-        mut session: Session,
-        listener: TcpListener,
-        requests: usize,
-    ) -> JoinHandle<(Session, Vec<Event>)> {
-        std::thread::spawn(move || {
-            let events = (0..requests)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
-            (session, events)
-        })
     }
 
     #[test]
@@ -479,7 +451,7 @@ mod tests {
         // Three sends; three peek-locks and the one that finds nothing left
         // unlocked; a complete, an unlock and a complete; a peek-lock, the
         // empty one, a complete.
-        let far_end = serve(near.session(), listener, 13);
+        let far_end = serving(near.session(), listener, 13, Session::serve_one);
         near.send("", b"UNA:+.? '").expect("its own queue");
         near.send("orders", &[0, 0xff, b'\r', b'\n'])
             .expect("a queue name");
@@ -531,7 +503,7 @@ mod tests {
     fn a_wrong_key_is_refused_with_service_buss_own_status_and_the_reason() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let session = node("http://x").admitting(admitting("secret")).session();
-        let far_end = serve(session, listener, 1);
+        let far_end = serving(session, listener, 1, Session::serve_one);
         let failure = node(&format!("http://{address}"))
             .presenting(presenting("d3Jvbmc="))
             .expect("presents")
@@ -550,15 +522,14 @@ mod tests {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         // A send; a peek-lock, the empty one after it; a complete.
         let session = node("http://x").admitting(admitting(&drawn)).session();
-        let far_end = serve(session, listener, 4);
+        let far_end = serving(session, listener, 4, Session::serve_one);
         let endpoint = format!("http://{address}");
         let kept = Arc::new(Kept::default());
         let unnamed = [given("queue", "orders")];
         let refused = ServiceBusTransport::open(&endpoint, Applies::Send, &unnamed)
             .expect("built")
             .presenting(kept.presenting_in("partner-x.bus", SAS))
-            .err()
-            .expect("a secret with no policy is refused");
+            .expect_err("a secret with no policy is refused");
         assert!(
             !refused.retryable && refused.message.contains("\"key_name\""),
             "{refused}"
@@ -626,28 +597,16 @@ mod tests {
         );
         assert_eq!(loopback.name(), "azure-service-bus");
         assert_eq!(loopback.ceiling(), Some(ceiling()));
-        assert!(loopback.refuses(&[0xff]).is_none());
-    }
-
-    /// The System Tests' edge payloads, written here so the crate does not
-    /// depend on them, and one at the brim.
-    fn edge_payloads() -> Vec<(&'static str, Vec<u8>)> {
-        vec![
-            ("empty", Vec::new()),
-            ("one byte", vec![0x2a]),
-            ("every byte", (0..=255).collect()),
-            ("nul run", vec![0; 512]),
-            ("high bytes", vec![0xff; 512]),
-            ("crlf storm", b"\r\n".repeat(400)),
-            ("the brim", vec![b'x'; ceiling()]),
-        ]
+        assert_matches!(loopback.refuses(&[0xff]), None);
     }
 
     #[test]
     fn the_loopback_returns_the_edge_payloads_whole_and_refuses_over_the_brim() {
         let loopback = ServiceBusTransport::loopback();
-        for (name, payload) in edge_payloads() {
-            assert!(loopback.refuses(&payload).is_none(), "{name}");
+        let mut edges = transport::payload::edge_payloads();
+        edges.push(("the brim", vec![b'x'; ceiling()]));
+        for (name, payload) in edges {
+            assert_matches!(loopback.refuses(&payload), None, "{name}");
             let arrived = loopback.round(&payload).expect(name);
             assert_eq!(arrived.bytes, payload, "{name}");
         }

@@ -20,12 +20,10 @@ fn a_keyed_message_carries_the_journey_id_as_its_message_id_on_every_attempt() {
         ServiceBusTransport::new(format!("http://{address}"), "orders").with_policy("policy");
     let mut session = near.session();
     let far_end = thread::spawn(move || {
-        (0..3)
-            .map(|_| match session.serve_one(&listener).expect("served") {
-                Event::Sent(taken) => taken.origin_uri,
-                other => panic!("not a send: {other:?}"),
-            })
-            .collect::<Vec<_>>()
+        Vec::from_fn(3, |_| match session.serve_one(&listener).expect("served") {
+            Event::Sent(taken) => taken.origin_uri,
+            other => panic!("not a send: {other:?}"),
+        })
     });
     near.send_from("", transport::Outgoing::held(b"order").keyed(KEY))
         .expect("sent");

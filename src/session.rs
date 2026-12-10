@@ -9,12 +9,13 @@
 //! `BrokerProperties` for a peek-lock and 204 where the queue is empty, 200
 //! for a complete and for an unlock, the XML error with its subcode, the
 //! mechanism's words where it refused. It checks no token itself
-//! (`azure::signing::admitted`); until 2026-12-04 it verified one with
+//! (`azure::signing::refusing`); until 2026-12-04 it verified one with
 //! `azure::sas`. A peek-lock that finds nothing answers at once and
 //! records the wait it was asked for rather than holding the connection; a
 //! locked message stays on the queue until it is completed, as the service
 //! keeps it, and is offered again once it is unlocked. The namespace an
-//! origin names is the one the request's `Host` reaches.
+//! origin names is the one the request's `Host` reaches
+//! (`azure::namespace::origin`).
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -71,6 +72,18 @@ pub struct Session {
     timeout: Option<Duration>,
 }
 
+/// What admits each request has nothing to show but that it is there.
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("admitting", &self.admit.is_some())
+            .field("queues", &self.queues.len())
+            .field("next", &self.next)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Session {
     /// Answer the requests `admit` admits, each by the mechanism its
     /// `Authorization` names; every request where it is handed none.
@@ -109,25 +122,18 @@ impl Session {
     /// # Errors
     /// Where the connection could not be accepted, broke, or sent nothing.
     pub fn serve_one(&mut self, listener: &TcpListener) -> Result<Event> {
-        // A far end holds no Clock: its one request counts on the
-        // operating system's.
-        let clock = std::sync::Arc::new(xcore::SystemClock);
-        server::serve_one(listener, self.timeout, clock, |request| {
-            self.answer(request)
-        })
+        server::serve_one_at_far_end(listener, self.timeout, |request| self.answer(request))
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        if let Some(admit) = &self.admit
-            && let Err(failure) = azure::signing::admitted(admit.as_ref(), request)
-        {
-            return refused(401, &failure.message);
+        if let Some(why) = azure::signing::refusing(self.admit.as_deref(), request) {
+            return refused(401, &why);
         }
-        let path = request.path.strip_prefix('/').unwrap_or(&request.path);
+        let path = request.path.trim_prefix('/');
         let Some((queue, rest)) = path.rsplit_once("/messages") else {
             return refused(404, "40400: Not a queue's messages");
         };
-        let origin = origin(request, queue);
+        let origin = namespace::origin(request, queue).to_string();
         match (request.method.as_str(), rest) {
             ("POST", "") => self.send(queue, &origin, request),
             ("POST", "/head") => self.peek_lock(queue, &origin, request),
@@ -150,19 +156,24 @@ impl Session {
             Err(failure) => return refused(400, &format!("40000: {}", failure.message)),
         };
         let sequence = self.next;
-        self.next += 1;
+        self.next = self.next.saturating_add(1);
         let id = chosen_id(&properties).unwrap_or_else(|| format!("{sequence:08x}-xmip"));
+        let sent = Taken::new(format!("{origin}#{id}"), request.body.clone());
         let held = Held {
-            id: id.clone(),
+            id,
             sequence,
             body: request.body.clone(),
             lock: None,
         };
-        self.queues.entry(queue.to_string()).or_default().push(held);
-        (
-            Event::Sent(Taken::new(format!("{origin}#{id}"), request.body.clone())),
-            Response::new(201),
-        )
+        // The queue's name is copied once, on its first message; the other
+        // calls only look it up.
+        match self.queues.get_mut(queue) {
+            Some(messages) => messages.push(held),
+            None => {
+                self.queues.insert(queue.to_string(), vec![held]);
+            }
+        }
+        (Event::Sent(sent), Response::new(201))
     }
 
     fn peek_lock(&mut self, queue: &str, origin: &str, request: &Request) -> (Event, Response) {
@@ -171,13 +182,15 @@ impl Session {
             .and_then(|w| w.parse().ok())
             .unwrap_or(0);
         let next = self.next;
-        let held = self.queues.entry(queue.to_string()).or_default();
-        let Some(message) = held.iter_mut().find(|m| m.lock.is_none()) else {
+        let unlocked = self
+            .queues
+            .get_mut(queue)
+            .and_then(|held| held.iter_mut().find(|m| m.lock.is_none()));
+        let Some(message) = unlocked else {
             return (locked(queue, None, wait), Response::new(204));
         };
         let lock = format!("lock-{next:08x}");
-        self.next += 1;
-        message.lock = Some(lock.clone());
+        self.next = next.saturating_add(1);
         let properties = json!({
             "MessageId": message.id,
             "LockToken": lock,
@@ -192,19 +205,23 @@ impl Session {
                 &format!("{origin}/messages/{}/{lock}", message.id),
             )
             .body(&message.body);
+        message.lock = Some(lock);
         (locked(queue, Some(message.id.clone()), wait), response)
     }
 
     fn receive_and_delete(&mut self, queue: &str, origin: &str) -> (Event, Response) {
-        let held = self.queues.entry(queue.to_string()).or_default();
-        let Some(at) = held.iter().position(|m| m.lock.is_none()) else {
+        let removed = self.queues.get_mut(queue).and_then(|held| {
+            let at = held.iter().position(|m| m.lock.is_none())?;
+            Some(held.remove(at))
+        });
+        let Some(message) = removed else {
             return (locked(queue, None, 0), Response::new(204));
         };
-        let message = held.remove(at);
         let properties = json!({ "MessageId": message.id, "SequenceNumber": message.sequence });
-        let response = Response::new(200)
-            .header(BROKER_PROPERTIES, &properties.to_string())
-            .body(&message.body);
+        let response = Response {
+            body: message.body,
+            ..Response::new(200).header(BROKER_PROPERTIES, &properties.to_string())
+        };
         (
             Event::Completed(format!("{origin}#{}", message.id)),
             response,
@@ -212,11 +229,13 @@ impl Session {
     }
 
     fn complete(&mut self, queue: &str, origin: &str, locked: &str) -> (Event, Response) {
-        let held = self.queues.entry(queue.to_string()).or_default();
-        let Some(at) = under_lock(held, locked) else {
+        let removed = self.queues.get_mut(queue).and_then(|held| {
+            let at = under_lock(held, locked)?;
+            Some(held.remove(at))
+        });
+        let Some(message) = removed else {
             return refused(404, "40400: No such message under that lock");
         };
-        let message = held.remove(at);
         (
             Event::Completed(format!("{origin}#{}", message.id)),
             Response::new(200),
@@ -226,13 +245,16 @@ impl Session {
     /// Unlock: the message stays on the queue, offered to the next
     /// peek-lock, as the service abandons it.
     fn unlock(&mut self, queue: &str, origin: &str, locked: &str) -> (Event, Response) {
-        let held = self.queues.entry(queue.to_string()).or_default();
-        let Some(at) = under_lock(held, locked) else {
+        let abandoned = self.queues.get_mut(queue).and_then(|held| {
+            let at = under_lock(held, locked)?;
+            held.get_mut(at)
+        });
+        let Some(message) = abandoned else {
             return refused(404, "40400: No such message under that lock");
         };
-        held[at].lock = None;
+        message.lock = None;
         (
-            Event::Abandoned(format!("{origin}#{}", held[at].id)),
+            Event::Abandoned(format!("{origin}#{}", message.id)),
             Response::new(200),
         )
     }
@@ -243,13 +265,6 @@ fn under_lock(held: &[Held], locked: &str) -> Option<usize> {
     let (id, lock) = locked.strip_prefix('/')?.split_once('/')?;
     held.iter()
         .position(|m| m.id == id && m.lock.as_deref() == Some(lock))
-}
-
-/// The queue `queue` as an origin names it: the namespace the request's
-/// `Host` reaches, then the queue's path.
-fn origin(request: &Request, queue: &str) -> String {
-    let host = request.header_value("host").unwrap_or_default();
-    format!("http://{host}/{queue}")
 }
 
 fn locked(queue: &str, id: Option<String>, wait: u8) -> Event {

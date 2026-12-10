@@ -1,5 +1,6 @@
 //! Xmip's side: the four calls a Location makes, each one request with a
-//! Shared Access Signature over one connection to the namespace.
+//! Shared Access Signature over one connection to the namespace, which the
+//! Azure crate's `azure::namespace::Namespace` sends and judges.
 //!
 //! A queue is a path under the namespace — `https://ns.servicebus.windows.
 //! net/orders` at Azure, `http://127.0.0.1:port/orders` for a stand-in
@@ -14,21 +15,25 @@
 //! (xmip-core-authenticate-azure-sas, handed in by the build), through
 //! `http::signed`: the token names the queue's URL, its scope, and lives as
 //! long as that module says. Until 2026-12-04 the signer was `azure::sas`,
-//! both sides.
+//! both sides. Until 2026-12-10 this client held the namespace's URL, the
+//! signer and the connections itself, as azure-event-hubs's did.
 
-use std::time::Duration;
+use std::fmt::NumBuffer;
 
 use serde_json::Value;
-use transport::Presenting;
 use transport::error::{Result, protocol_error};
 
 use crate::MAX_WAIT;
 use crate::properties::{self, property};
-use azure::namespace;
-use http::endpoint::{Connections, Offer};
-use http::signed::Signer;
-use net::Endpoint;
-use net::http::{Request, Response};
+use azure::namespace::{Namespace, Service};
+use net::http::Request;
+
+/// Service Bus, as the signatures it carries and the failures it answers
+/// name it.
+pub const SERVICE: Service = Service {
+    technology: "azure-service-bus",
+    name: "Service Bus",
+};
 
 /// One message as it came off the queue, locked to this receiver.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,54 +47,24 @@ pub struct Locked {
     pub headers: Vec<(String, String)>,
 }
 
+/// The four calls a Location makes to the queues under its namespace.
+#[derive(Debug)]
 pub struct Client {
-    namespace: String,
-    endpoint: Endpoint,
-    signer: Signer,
-    timeout: Option<Duration>,
-    /// The connections kept to the service, shared with the transport
-    /// that made this client.
-    connections: Connections,
+    namespace: Namespace,
 }
 
 impl Client {
-    /// Speak to the namespace at `endpoint` — `http://host:port` or
-    /// `https://host:port` — as the shared access policy `policy`, each
-    /// request signed by the identity `presenting` holds, its secret read
-    /// as the request is made; unsigned where it is handed none.
-    ///
-    /// # Errors
-    /// Where `endpoint` is not an HTTP URL.
-    pub fn new(endpoint: &str, policy: &str, presenting: Option<Presenting>) -> Result<Self> {
-        let parsed = Endpoint::parse(endpoint)?;
-        Ok(Self {
-            namespace: endpoint.trim_end_matches('/').to_string(),
-            signer: Signer::new(presenting, policy, &parsed, "azure-service-bus"),
-            endpoint: parsed,
-            timeout: None,
-            connections: Connections::new(),
-        })
+    /// Speak to the queues under `namespace`, which signs each request and
+    /// judges its answer.
+    #[must_use]
+    pub const fn new(namespace: Namespace) -> Self {
+        Self { namespace }
     }
 
-    /// Give up on an endpoint that stops answering after `timeout`.
+    /// The namespace the queues are under.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
-    }
-
-    /// Keep connections among `connections`, which the transport holds
-    /// across every client it makes.
-    #[must_use]
-    pub fn sharing(mut self, connections: Connections) -> Self {
-        self.connections = connections;
-        self
-    }
-
-    /// The resource a token for `queue` names: the queue's own URL.
-    #[must_use]
-    pub fn resource(&self, queue: &str) -> String {
-        format!("{}/{queue}", self.namespace)
+    pub const fn namespace(&self) -> &Namespace {
+        &self.namespace
     }
 
     /// Send `bytes` as one message to `queue`, under `key` as its
@@ -106,7 +81,7 @@ impl Client {
             let properties = serde_json::json!({ "MessageId": key });
             request = request.header(properties::BROKER_PROPERTIES, &properties.to_string());
         }
-        self.call(queue, request.body(bytes)).map(|_| ())
+        self.namespace.call(queue, request.body(bytes)).map(|_| ())
     }
 
     /// The next message on `queue`, locked to this receiver until it is
@@ -118,9 +93,10 @@ impl Client {
     /// could not be reached, or answered a message with no id or lock
     /// token.
     pub fn peek_lock(&self, queue: &str, wait: u8) -> Result<Option<Locked>> {
+        let mut seconds = NumBuffer::new();
         let request = Request::new("POST", format!("/{queue}/messages/head"))
-            .query("timeout", &wait.min(MAX_WAIT).to_string());
-        let answer = self.call(queue, request)?;
+            .query("timeout", wait.min(MAX_WAIT).format_into(&mut seconds));
+        let answer = self.namespace.call(queue, request)?;
         if answer.status == 204 {
             return Ok(None);
         }
@@ -133,7 +109,10 @@ impl Client {
         Ok(Some(Locked {
             id: named("MessageId")?,
             lock_token: named("LockToken")?,
-            sequence: properties["SequenceNumber"].as_u64().unwrap_or(0),
+            sequence: properties
+                .get("SequenceNumber")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
             body: answer.body,
             headers: answer.headers,
         }))
@@ -147,7 +126,7 @@ impl Client {
     /// reached.
     pub fn complete(&self, queue: &str, id: &str, lock_token: &str) -> Result<()> {
         let request = Request::new("DELETE", format!("/{queue}/messages/{id}/{lock_token}"));
-        self.call(queue, request).map(|_| ())
+        self.namespace.call(queue, request).map(|_| ())
     }
 
     /// Unlock the message `id` on `queue`, held under `lock_token`: it
@@ -159,17 +138,7 @@ impl Client {
     /// reached.
     pub fn abandon(&self, queue: &str, id: &str, lock_token: &str) -> Result<()> {
         let request = Request::new("PUT", format!("/{queue}/messages/{id}/{lock_token}"));
-        self.call(queue, request).map(|_| ())
-    }
-
-    fn call(&self, queue: &str, request: Request) -> Result<Response> {
-        let request = request.header("Host", &self.endpoint.authority());
-        let length = u64::try_from(request.body.len()).unwrap_or(u64::MAX);
-        let signed = self.signer.sign(&self.resource(queue), request, length)?;
-        let answer =
-            self.connections
-                .exchange(&self.endpoint, self.timeout, Offer::Http11, &signed)?;
-        namespace::judge("Service Bus", answer)
+        self.namespace.call(queue, request).map(|_| ())
     }
 }
 
@@ -187,8 +156,9 @@ mod tests {
     use azure::signing::SAS;
     use std::assert_matches;
     use std::sync::Arc;
+    use std::time::Duration;
     use transport::secured::Kept;
-    use transport::socket;
+    use transport::{Presenting, socket};
 
     /// The policy's key the Location's secret holds, presented by the
     /// capability's stand-in, never the mechanism's module (ADR-0068).
@@ -199,21 +169,21 @@ mod tests {
         (kept.presenting_in("partner-x.bus", SAS), key)
     }
 
+    /// A client of the namespace at `endpoint`, signing as `policy` by
+    /// `presenting` where it is handed one.
+    fn client_at(endpoint: &str, presenting: Option<Presenting>) -> Client {
+        let namespace = Namespace::new(SERVICE, endpoint, "policy", presenting).expect("endpoint");
+        Client::new(namespace.timing_out_after(Duration::from_secs(2)))
+    }
+
     #[test]
     fn the_three_calls_reach_a_session_and_come_back_shaped_as_service_bus_shapes_them() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let (presenting, key) = presenting();
         let admit = http::fixture::admitting(SAS[0], "policy", &key);
-        let far_end = std::thread::spawn(move || {
-            let mut session = Session::new(Some(admit)).timing_out_after(Duration::from_secs(2));
-            let events: Vec<Event> = (0..6)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
-            (session, events)
-        });
-        let client = Client::new(&format!("http://{address}/"), "policy", Some(presenting))
-            .expect("endpoint")
-            .timing_out_after(Duration::from_secs(2));
+        let session = Session::new(Some(admit)).timing_out_after(Duration::from_secs(2));
+        let far_end = http::fixture::serving(session, listener, 6, Session::serve_one);
+        let client = client_at(&format!("http://{address}/"), Some(presenting));
         client.send("orders", b"UNA:+.? '", None).expect("sent");
         client
             .send("orders", &[0, 0xff, b'\n'], None)
@@ -229,7 +199,7 @@ mod tests {
             .expect("locked")
             .expect("a message");
         assert_eq!(second.body, [0, 0xff, b'\n']);
-        assert!(client.peek_lock("orders", 0).expect("none").is_none());
+        assert_matches!(client.peek_lock("orders", 0), Ok(None));
         client
             .complete("orders", &first.id, &first.lock_token)
             .expect("completed");
@@ -255,6 +225,10 @@ mod tests {
             events[5],
             Event::Completed(format!("http://{address}/orders#{}", first.id))
         );
+        assert_eq!(
+            client.namespace().resource("orders"),
+            format!("http://{address}/orders")
+        );
     }
 
     #[test]
@@ -264,7 +238,7 @@ mod tests {
             let mut session = Session::new(None);
             session.serve_one(&listener).expect("served")
         });
-        let client = Client::new(&format!("http://{address}"), "policy", None).expect("ok");
+        let client = client_at(&format!("http://{address}"), None);
         let gone = client
             .complete("orders", "m-1", "no-such-lock")
             .expect_err("lapsed");
@@ -274,13 +248,8 @@ mod tests {
             far_end.join().expect("thread"),
             Event::Refused("40400".to_string())
         );
-        let nobody = Client::new("http://127.0.0.1:1", "p", None).expect("ok");
+        let nobody = client_at("http://127.0.0.1:1", None);
         assert!(nobody.send("q", b"x", None).expect_err("nobody").retryable);
-        assert!(Client::new("ns.local", "p", None).is_err());
-        assert_eq!(
-            client.resource("orders"),
-            format!("http://{address}/orders")
-        );
         assert_eq!(
             chosen_id(&serde_json::json!({"MessageId": "m"})),
             Some("m".to_string())
