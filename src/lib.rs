@@ -286,6 +286,15 @@ impl Transport for ServiceBusTransport {
             });
             arrived.push(
                 Arrived::whole(origin, locked.body, acknowledgement)
+                    .with_record(&[
+                        "service-bus",
+                        &queue_url,
+                        &if locked.sequence == 0 {
+                            String::new()
+                        } else {
+                            locked.sequence.to_string()
+                        },
+                    ])
                     .detected()
                     .with_headers(Headers::of("http").text(locked.headers)),
             );
@@ -467,12 +476,14 @@ mod tests {
         let queue_url = format!("http://{address}/orders");
         assert!(first.origin_uri.starts_with(&format!("{queue_url}#")));
         let failed_origin = second.origin_uri.clone();
+        let source = second.source_record().expect("stable source");
         second.failed().expect("unlocked");
         third
             .refused(transport::Refusal::Unacceptable)
             .expect("completed");
         let again = near.receive().expect("received again");
         assert_eq!(again.len(), 1, "the failed one, and only it");
+        assert_eq!(again[0].source_record(), Some(source));
         let again = again.into_iter().next().expect("one").taken().expect("ok");
         assert_eq!(
             (again.origin_uri, again.bytes),
