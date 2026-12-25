@@ -13,7 +13,7 @@ The namespace each request goes to, signed for the queue's URL and its answer ju
 A receive peek-locks each message and completes none; it never receives and deletes. Every message it hands on is whole and stays locked until the runtime gives its verdict after the whole receive cycle (runtime-model section 5):
 
 - **Accepted** completes it (`DELETE …/messages/<id>/<lock>`).
-- **Refused** completes it too. Dead-lettering is a settlement of the Advanced Message Queuing Protocol (AMQP) and of Azure's software development kits, and the REST interface has no dead-letter call, so a refused message is not received again; the runtime has audited the refusal and keeps the Stream from Message creation on (ADR-0013).
+- **Refused** releases the peek lock for redelivery. The queue controls when repeated deliveries go to its dead-letter queue.
 - **Failed** unlocks it (`PUT …/messages/<id>/<lock>`), so the next peek-lock is handed it again rather than after its lock lapses.
 
 A crash before the verdict leaves the message to its lock's lapse: at least once, never a loss.

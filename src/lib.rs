@@ -259,13 +259,8 @@ impl Transport for ServiceBusTransport {
 
     /// Up to [`MAX_MESSAGES`] messages, peek-locked one at a time, each
     /// whole and left locked: the receive completes nothing, and never
-    /// receives and deletes. Its acknowledgement completes the message on
-    /// [`Verdict::Accepted`], and on [`Verdict::Refused`] too: dead-lettering
-    /// is a settlement of the AMQP protocol and the SDKs, and the REST API
-    /// these four calls are has none, so a refused message is completed and
-    /// not received again — the runtime audited the refusal and keeps the
-    /// Stream. On [`Verdict::Failed`] it unlocks the message, so the next
-    /// peek-lock is handed it again.
+    /// receives and deletes. Complete only on acceptance. Abandon both
+    /// refusals and transient failures. Only the first poll may wait.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
         let client = Arc::new(self.client()?);
         let queue_url = client.namespace().resource(&self.queue);
@@ -274,15 +269,16 @@ impl Transport for ServiceBusTransport {
         let queue: Arc<str> = Arc::from(self.queue.as_str());
         let mut arrived = Vec::new();
         while arrived.len() < MAX_MESSAGES.min(most) {
-            let Some(locked) = client.peek_lock(&self.queue, self.wait)? else {
+            let wait = if arrived.is_empty() { self.wait } else { 0 };
+            let Some(locked) = client.peek_lock(&self.queue, wait)? else {
                 break;
             };
             let origin = format!("{queue_url}#{}", locked.id);
             let (client, queue) = (Arc::clone(&client), Arc::clone(&queue));
             let (id, lock) = (locked.id, locked.lock_token);
             let acknowledgement = Acknowledgement::deferred(move |verdict| match verdict {
-                Verdict::Accepted | Verdict::Refused(_) => client.complete(&queue, &id, &lock),
-                Verdict::Failed => client.abandon(&queue, &id, &lock),
+                Verdict::Accepted => client.complete(&queue, &id, &lock),
+                Verdict::Failed | Verdict::Refused(_) => client.abandon(&queue, &id, &lock),
             });
             arrived.push(
                 Arrived::whole(origin, locked.body, acknowledgement)
@@ -451,16 +447,13 @@ mod tests {
     }
 
     #[test]
-    fn an_accepted_or_refused_message_is_completed_and_a_failed_one_is_received_again() {
+    fn only_an_accepted_message_is_completed_and_a_failed_one_is_received_again() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let near = node(&format!("http://{address}"))
             .admitting(admitting("secret"))
             .presenting(presenting("secret"))
             .expect("presents");
-        // Three sends; three peek-locks and the one that finds nothing left
-        // unlocked; a complete, an unlock and a complete; a peek-lock, the
-        // empty one, a complete.
-        let far_end = serving(near.session(), listener, 13, Session::serve_one);
+        let far_end = serving(near.session(), listener, 15, Session::serve_one);
         near.send("", b"UNA:+.? '").expect("its own queue");
         near.send("orders", &[0, 0xff, b'\r', b'\n'])
             .expect("a queue name");
@@ -480,11 +473,13 @@ mod tests {
         second.failed().expect("unlocked");
         third
             .refused(transport::Refusal::Unacceptable)
-            .expect("completed");
-        let again = near.receive().expect("received again");
-        assert_eq!(again.len(), 1, "the failed one, and only it");
-        assert_eq!(again[0].source_record(), Some(source));
-        let again = again.into_iter().next().expect("one").taken().expect("ok");
+            .expect("unlocked");
+        let mut retried = near.receive().expect("received again").into_iter();
+        assert_eq!(retried.as_slice()[0].source_record(), Some(source));
+        let again = retried.next().expect("failed").taken().expect("ok");
+        let refused = retried.next().expect("refused").taken().expect("ok");
+        assert_eq!(refused.origin_uri, third_origin);
+        assert!(retried.next().is_none());
         assert_eq!(
             (again.origin_uri, again.bytes),
             (failed_origin.clone(), vec![0, 0xff, b'\r', b'\n'])
@@ -506,8 +501,10 @@ mod tests {
         assert_matches!(&events[6], Event::Locked { id: None, .. });
         assert_eq!(events[7], Event::Completed(first.origin_uri));
         assert_eq!(events[8], Event::Abandoned(failed_origin.clone()));
-        assert_eq!(events[9], Event::Completed(third_origin));
-        assert_eq!(events[12], Event::Completed(failed_origin));
+        assert_eq!(events[9], Event::Abandoned(third_origin.clone()));
+        assert_matches!(&events[4], Event::Locked { wait: 0, .. });
+        assert_eq!(events[13], Event::Completed(failed_origin));
+        assert_eq!(events[14], Event::Completed(third_origin));
     }
 
     #[test]
