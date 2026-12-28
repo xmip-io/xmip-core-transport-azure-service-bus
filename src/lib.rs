@@ -302,6 +302,10 @@ impl Transport for ServiceBusTransport {
         transport::Sending::Gathered("one Service Bus message carries the whole body")
     }
 
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("a peek-lock answers the message whole")
+    }
+
     /// The key is the message's `MessageId`, in its `BrokerProperties`: a
     /// queue with duplicate detection on drops a message whose id it has
     /// seen within its detection window.
