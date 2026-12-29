@@ -199,9 +199,9 @@ impl Session {
         });
         let response = Response::new(201)
             .header(BROKER_PROPERTIES, &properties.to_string())
-            .header("Content-Type", "application/octet-stream")
+            .header(codec::header::CONTENT_TYPE, codec::mime::OCTET_STREAM)
             .header(
-                "Location",
+                codec::header::LOCATION,
                 &format!("{origin}/messages/{}/{lock}", message.id),
             )
             .body(&message.body);
@@ -293,8 +293,11 @@ mod tests {
     /// (ADR-0068).
     fn signed_with(method: &str, path: &str, key: &str) -> Request {
         Request::new(method, path)
-            .header("Host", "ns.local")
-            .header("Authorization", &format!("SharedAccessSignature {key}"))
+            .header(codec::header::HOST, "ns.local")
+            .header(
+                codec::header::AUTHORIZATION,
+                &format!("SharedAccessSignature {key}"),
+            )
     }
 
     fn signed(method: &str, path: &str) -> Request {
@@ -336,7 +339,7 @@ mod tests {
             .to_string();
         assert!(
             response
-                .header_value("location")
+                .header_value(codec::header::LOCATION)
                 .expect("a location")
                 .ends_with(&format!("/orders/messages/00000001-xmip/{lock}"))
         );
@@ -387,7 +390,8 @@ mod tests {
         let (event, response) = session.answer(&wrong);
         assert_eq!(response.status, 401);
         assert_matches!(event, Event::Refused(why) if why.contains("policy's secret"));
-        let unsigned = Request::new("POST", "/orders/messages").header("Host", "ns.local");
+        let unsigned =
+            Request::new("POST", "/orders/messages").header(codec::header::HOST, "ns.local");
         let (_, response) = session.answer(&unsigned);
         assert_eq!(response.status, 401, "a request with no token");
         let (event, _) = Session::new(None).answer(&unsigned.body(b"e"));

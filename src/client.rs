@@ -76,7 +76,7 @@ impl Client {
     /// could not be reached.
     pub fn send(&self, queue: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
         let mut request = Request::new("POST", format!("/{queue}/messages"))
-            .header("Content-Type", "application/octet-stream");
+            .header(codec::header::CONTENT_TYPE, codec::mime::OCTET_STREAM);
         if let Some(key) = key {
             let properties = serde_json::json!({ "MessageId": key });
             request = request.header(properties::BROKER_PROPERTIES, &properties.to_string());
