@@ -97,10 +97,11 @@ impl Session {
         }
     }
 
-    /// Give up on a client that stops mid-request after `timeout`.
+    /// Give up on a client that stops mid-request after `timeout`; wait
+    /// as long as the connection does where it is `None`.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+    pub const fn timing_out_after(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 

@@ -154,6 +154,7 @@ mod tests {
     use super::*;
     use crate::session::{Event, Session};
     use azure::signing::SAS;
+    use http::endpoint::Connections;
     use std::assert_matches;
     use std::sync::Arc;
     use std::time::Duration;
@@ -172,8 +173,15 @@ mod tests {
     /// A client of the namespace at `endpoint`, signing as `policy` by
     /// `presenting` where it is handed one.
     fn client_at(endpoint: &str, presenting: Option<Presenting>) -> Client {
-        let namespace = Namespace::new(SERVICE, endpoint, "policy", presenting).expect("endpoint");
-        Client::new(namespace.timing_out_after(Duration::from_secs(2)))
+        let namespace = Namespace::new(
+            SERVICE,
+            endpoint,
+            "policy",
+            presenting,
+            (&Connections::new(), Some(Duration::from_secs(2))),
+        )
+        .expect("endpoint");
+        Client::new(namespace)
     }
 
     #[test]
@@ -181,7 +189,7 @@ mod tests {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let (presenting, key) = presenting();
         let admit = http::fixture::admitting(SAS[0], "policy", &key);
-        let session = Session::new(Some(admit)).timing_out_after(Duration::from_secs(2));
+        let session = Session::new(Some(admit)).timing_out_after(Some(Duration::from_secs(2)));
         let far_end = http::fixture::serving(session, listener, 6, Session::serve_one);
         let client = client_at(&format!("http://{address}/"), Some(presenting));
         client.send("orders", b"UNA:+.? '", None).expect("sent");

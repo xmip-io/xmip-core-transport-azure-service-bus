@@ -206,24 +206,21 @@ impl ServiceBusTransport {
     /// # Errors
     /// Where the endpoint is not an HTTP URL.
     pub fn client(&self) -> Result<Client> {
-        let presenting = self.presenting.clone();
-        let namespace = Namespace::new(client::SERVICE, &self.endpoint, &self.policy, presenting)?
-            .sharing(self.connections.clone());
-        Ok(Client::new(match self.timeout {
-            Some(timeout) => namespace.timing_out_after(timeout),
-            None => namespace,
-        }))
+        Namespace::new(
+            client::SERVICE,
+            &self.endpoint,
+            &self.policy,
+            self.presenting.clone(),
+            (&self.connections, self.timeout),
+        )
+        .map(Client::new)
     }
 
     /// A far end that admits by what this transport is handed, for a test
     /// or the System Tests to run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session = Session::new(self.admit.clone());
-        match self.timeout {
-            Some(timeout) => session.timing_out_after(timeout),
-            None => session,
-        }
+        Session::new(self.admit.clone()).timing_out_after(self.timeout)
     }
 
     /// The queue a target names, or this transport's own where it names
