@@ -26,7 +26,7 @@ A keyed send (`Outgoing::key`) carries the Journey's identifier as the message's
 
 - **The wire.** On receive and on send, Xmip's Transport Layer Security (TLS) ([xmip-core-library-tls](https://github.com/xmip-io/xmip-core-library-tls), through the http technology's `tls` feature, which the service links) where the namespace's URL is `https://`; an `http://` URL, a stand-in's, is in the clear.
 - **What it presents.** A Shared Access Signature in the `Authorization` header of every request, sends and a receive's peek-locks, completes and unlocks alike (`Configured::FRAMES`). It is made from the Location's own `secret`, the key of the shared access policy `key_name` names (`Configured::OWN`), or from its Party's identity (ADR-0019 clause 3).
-  - [xmip-core-authenticate-azure-sas](https://github.com/xmip-io/xmip-core-authenticate-azure-sas), handed in by the build, makes the token through `http::signed`, naming the queue's URL; the crate holds no mechanism of its own (ADR-0068).
+  - [xmip-core-identity-azure-sas](https://github.com/xmip-io/xmip-core-identity-azure-sas), handed in by the build, makes the token through `http::signed`, naming the queue's URL; the crate holds no mechanism of its own (ADR-0068).
   - Each request reads the key again, so a changed key needs no restart (ADR-0019, amendment 2026-10-29; ADR-0015, amendment 2026-11-25).
   - A secret without a `key_name` refuses the Location as its node starts.
   - The test far end (`Session`) admits through the module's inward side it is handed (`ServiceBusTransport::admitting`), and takes every request where handed none, as the loopback pair is.

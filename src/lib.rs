@@ -42,7 +42,7 @@
 //!
 //! The Shared Access Signature is the identity's presenter's: the Location
 //! presents an identity, the build hands in the mechanism's module
-//! (xmip-core-authenticate-azure-sas), and the client signs through
+//! (xmip-core-identity-azure-sas), and the client signs through
 //! `http::signed`. The far end admits through what it is handed
 //! ([`ServiceBusTransport::admitting`]), the same module behind the gates.
 //! Until 2026-12-04 the signer was `azure::sas`, both sides.

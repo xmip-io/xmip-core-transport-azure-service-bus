@@ -12,7 +12,7 @@
 //!
 //! Each request is signed by the identity the Location presents, its
 //! presenter the Shared Access Signature's module
-//! (xmip-core-authenticate-azure-sas, handed in by the build), through
+//! (xmip-core-identity-azure-sas, handed in by the build), through
 //! `http::signed`: the token names the queue's URL, its scope, and lives as
 //! long as that module says. Until 2026-12-04 the signer was `azure::sas`,
 //! both sides. Until 2026-12-10 this client held the namespace's URL, the

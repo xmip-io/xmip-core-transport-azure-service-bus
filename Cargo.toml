@@ -36,7 +36,7 @@ net = { workspace = true, optional = true }
 # crate carried with its HMAC-SHA256 and base64 until 2026-09-14; what
 # Azure speaks is the Azure crate's (ADR-0044, the owner's ruling of
 # 2026-09-22). The signature itself is the presenter's,
-# xmip-core-authenticate-azure-sas, handed in by the build (ADR-0068). Its
+# xmip-core-identity-azure-sas, handed in by the build (ADR-0068). Its
 # declaration alone where this crate is (`key_name::key_name`).
 azure = { workspace = true, default-features = false }
 # BrokerProperties travels as a JSON header, and serde reads it.
